@@ -22,6 +22,8 @@
 namespace ROCKSDB_NAMESPACE {
 namespace lru_cache {
 
+class LRUCache;
+
 // LRU cache implementation. This class is not thread-safe.
 
 // An entry is a variable length heap-allocated structure.
@@ -308,12 +310,14 @@ class ALIGN_AS(CACHE_LINE_SIZE) LRUCacheShard final : public CacheShardBase {
   // Like Cache methods, but with an extra "hash" parameter.
   Status Insert(const Slice& key, uint32_t hash, Cache::ObjectPtr value,
                 const Cache::CacheItemHelper* helper, size_t charge,
-                LRUHandle** handle, Cache::Priority priority);
+                LRUHandle** handle, Cache::Priority priority,
+                LRUCache* lending_owner = nullptr);
 
   LRUHandle* CreateStandalone(const Slice& key, uint32_t hash,
                               Cache::ObjectPtr obj,
                               const Cache::CacheItemHelper* helper,
-                              size_t charge, bool allow_uncharged);
+                              size_t charge, bool allow_uncharged,
+                              LRUCache* lending_owner = nullptr);
 
   LRUHandle* Lookup(const Slice& key, uint32_t hash,
                     const Cache::CacheItemHelper* helper,
@@ -362,7 +366,9 @@ class ALIGN_AS(CACHE_LINE_SIZE) LRUCacheShard final : public CacheShardBase {
   // Insert an item into the hash table and, if handle is null, insert into
   // the LRU list. Older items are evicted as necessary. Frees `item` on
   // non-OK status.
-  Status InsertItem(LRUHandle* item, LRUHandle** handle);
+  Status InsertItem(LRUHandle* item, LRUHandle** handle,
+                    LRUCache* lending_owner = nullptr);
+  void SetCapacityLocked(size_t capacity);
 
   void LRU_Remove(LRUHandle* e);
   void LRU_Insert(LRUHandle* e);
@@ -455,6 +461,15 @@ class LRUCache
     : public ShardedCache<LRUCacheShard> {
  public:
   explicit LRUCache(const LRUCacheOptions& opts);
+  Status Insert(const Slice& key, ObjectPtr obj, const CacheItemHelper* helper,
+                size_t charge, Handle** handle = nullptr,
+                Priority priority = Priority::LOW,
+                const Slice& compressed = Slice(),
+                CompressionType type = kNoCompression) override;
+  Handle* CreateStandalone(const Slice& key, ObjectPtr obj,
+                           const CacheItemHelper* helper, size_t charge,
+                           bool allow_uncharged) override;
+  void SetCapacity(size_t capacity) override;
   const char* Name() const override { return "LRUCache"; }
   ObjectPtr Value(Handle* handle) override;
   size_t GetCharge(Handle* handle) const override;
@@ -470,6 +485,17 @@ class LRUCache
   size_t TEST_GetLRUSize();
   // Retrieves high pri pool ratio.
   double GetHighPriPoolRatio();
+
+ protected:
+  void AppendPrintableOptions(std::string& str) const override;
+
+ private:
+  friend class LRUCacheShard;
+  port::Mutex* LendingMutex() { return &config_mutex_; }
+  // Configuration and recipient locks held; no callbacks inside.
+  void LendCapacityLocked(LRUCacheShard* recipient, size_t total_charge,
+                          autovector<LRUHandle*>* evicted);
+  const bool enable_shard_capacity_lending_;
 };
 
 }  // namespace lru_cache

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <optional>
 
 #include "cache/secondary_cache_adapter.h"
 #include "monitoring/perf_context_imp.h"
@@ -49,15 +51,17 @@ LRUHandle* LRUHandleTable::Lookup(const Slice& key, uint32_t hash) {
 LRUHandle* LRUHandleTable::Insert(LRUHandle* h) {
   LRUHandle** ptr = FindPointer(h->key(), h->hash);
   LRUHandle* old = *ptr;
+  if (old == nullptr &&
+      (uint64_t{elems_} + 1 >= (uint64_t{1} << length_bits_))) {
+    // Resize can throw. Finish allocation before publishing h, so the caller
+    // still owns the uninstalled handle and accounting remains unchanged.
+    Resize();
+    ptr = FindPointer(h->key(), h->hash);
+  }
   h->next_hash = (old == nullptr ? nullptr : old->next_hash);
   *ptr = h;
   if (old == nullptr) {
     ++elems_;
-    if ((elems_ >> length_bits_) > 0) {  // elems_ >= length
-      // Since each cache entry is fairly large, we aim for a small
-      // average linked list length (<= 1).
-      Resize();
-    }
   }
   return old;
 }
@@ -322,16 +326,19 @@ void LRUCacheShard::MaintainPoolSize() {
 
 void LRUCacheShard::EvictFromLRU(size_t charge,
                                  autovector<LRUHandle*>* deleted) {
-  while ((usage_ + charge) > capacity_ && lru_.next != &lru_) {
+  while ((charge > capacity_ || usage_ > capacity_ - charge) &&
+         lru_.next != &lru_) {
     LRUHandle* old = lru_.next;
     // LRU list contains only elements which can be evicted.
     assert(old->InCache() && !old->HasRefs());
+    // Allocate list storage before unlinking, so allocation failure leaves
+    // ownership either in the shard or in the caller's deferred cleanup.
+    deleted->push_back(old);
     LRU_Remove(old);
     table_.Remove(old->key(), old->hash);
     old->SetInCache(false);
     assert(usage_ >= old->total_charge);
     usage_ -= old->total_charge;
-    deleted->push_back(old);
   }
 }
 
@@ -355,13 +362,17 @@ void LRUCacheShard::SetCapacity(size_t capacity) {
   autovector<LRUHandle*> last_reference_list;
   {
     DMutexLock l(mutex_);
-    capacity_ = capacity;
-    high_pri_pool_capacity_ = capacity_ * high_pri_pool_ratio_;
-    low_pri_pool_capacity_ = capacity_ * low_pri_pool_ratio_;
+    SetCapacityLocked(capacity);
     EvictFromLRU(0, &last_reference_list);
   }
 
   NotifyEvicted(last_reference_list);
+}
+
+void LRUCacheShard::SetCapacityLocked(size_t capacity) {
+  capacity_ = capacity;
+  high_pri_pool_capacity_ = capacity_ * high_pri_pool_ratio_;
+  low_pri_pool_capacity_ = capacity_ * low_pri_pool_ratio_;
 }
 
 void LRUCacheShard::SetStrictCapacityLimit(bool strict_capacity_limit) {
@@ -369,9 +380,20 @@ void LRUCacheShard::SetStrictCapacityLimit(bool strict_capacity_limit) {
   strict_capacity_limit_ = strict_capacity_limit;
 }
 
-Status LRUCacheShard::InsertItem(LRUHandle* e, LRUHandle** handle) {
+Status LRUCacheShard::InsertItem(LRUHandle* e, LRUHandle** handle,
+                               LRUCache* lending_owner) {
+  std::unique_ptr<LRUHandle, decltype(&free)> pending(e, &free);
   Status s = Status::OK();
-  autovector<LRUHandle*> last_reference_list;
+  struct DeferredEvictions {
+    LRUCacheShard* shard;
+    autovector<LRUHandle*> entries;
+    ~DeferredEvictions() noexcept(false) { shard->NotifyEvicted(entries); }
+  } cleanup{this, {}};
+  auto& last_reference_list = cleanup.entries;
+  // Declared after cleanup: locks exit before any deleter/callback, including
+  // exceptional exits while extending a donor's eviction list.
+  std::optional<MutexLock> capacity_lock;
+  if (lending_owner) capacity_lock.emplace(lending_owner->LendingMutex());
 
   {
     DMutexLock l(mutex_);
@@ -380,14 +402,21 @@ Status LRUCacheShard::InsertItem(LRUHandle* e, LRUHandle** handle) {
     // is freed or the lru list is empty.
     EvictFromLRU(e->total_charge, &last_reference_list);
 
-    if ((usage_ + e->total_charge) > capacity_ &&
+    if (lending_owner) {
+      lending_owner->LendCapacityLocked(this, e->total_charge,
+                                      &last_reference_list);
+    }
+
+    if ((e->total_charge > capacity_ || usage_ > capacity_ - e->total_charge) &&
         (strict_capacity_limit_ || handle == nullptr)) {
       e->SetInCache(false);
       if (handle == nullptr) {
         // Don't insert the entry but still return ok, as if the entry inserted
         // into cache and get evicted immediately.
         last_reference_list.push_back(e);
+        pending.release();
       } else {
+        pending.release();
         free(e);
         e = nullptr;
         *handle = nullptr;
@@ -396,7 +425,11 @@ Status LRUCacheShard::InsertItem(LRUHandle* e, LRUHandle** handle) {
     } else {
       // Insert into the cache. Note that the cache might get larger than its
       // capacity if not enough space was freed up.
+      // Reserve before changing table ownership; a replaced unpinned handle
+      // may need one additional deferred-free slot.
+      last_reference_list.reserve(last_reference_list.size() + 1);
       LRUHandle* old = table_.Insert(e);
+      pending.release();
       usage_ += e->total_charge;
       if (old != nullptr) {
         s = Status::OkOverwritten();
@@ -421,8 +454,6 @@ Status LRUCacheShard::InsertItem(LRUHandle* e, LRUHandle** handle) {
       }
     }
   }
-
-  NotifyEvicted(last_reference_list);
 
   return s;
 }
@@ -549,33 +580,55 @@ Status LRUCacheShard::Insert(const Slice& key, uint32_t hash,
                              Cache::ObjectPtr value,
                              const Cache::CacheItemHelper* helper,
                              size_t charge, LRUHandle** handle,
-                             Cache::Priority priority) {
+                             Cache::Priority priority, LRUCache* lending_owner) {
   LRUHandle* e = CreateHandle(key, hash, value, helper, charge);
+  if (e->total_charge < charge) {
+    free(e);
+    if (handle) *handle = nullptr;
+    return Status::MemoryLimit("Cache charge overflow");
+  }
   e->SetPriority(priority);
   e->SetInCache(true);
-  return InsertItem(e, handle);
+  return InsertItem(e, handle, lending_owner);
 }
 
 LRUHandle* LRUCacheShard::CreateStandalone(const Slice& key, uint32_t hash,
                                            Cache::ObjectPtr value,
                                            const Cache::CacheItemHelper* helper,
                                            size_t charge,
-                                           bool allow_uncharged) {
+                                           bool allow_uncharged,
+                                           LRUCache* lending_owner) {
   LRUHandle* e = CreateHandle(key, hash, value, helper, charge);
+  if (e->total_charge < charge) { free(e); return nullptr; }
+  std::unique_ptr<LRUHandle, decltype(&free)> pending(e, &free);
   e->SetIsStandalone(true);
   e->Ref();
 
-  autovector<LRUHandle*> last_reference_list;
+  struct DeferredEvictions {
+    LRUCacheShard* shard;
+    autovector<LRUHandle*> entries;
+    ~DeferredEvictions() noexcept(false) { shard->NotifyEvicted(entries); }
+  } cleanup{this, {}};
+  auto& last_reference_list = cleanup.entries;
+  std::optional<MutexLock> capacity_lock;
+  if (lending_owner) capacity_lock.emplace(lending_owner->LendingMutex());
 
   {
     DMutexLock l(mutex_);
 
     EvictFromLRU(e->total_charge, &last_reference_list);
 
-    if (strict_capacity_limit_ && (usage_ + e->total_charge) > capacity_) {
+    if (lending_owner) {
+      lending_owner->LendCapacityLocked(this, e->total_charge,
+                                      &last_reference_list);
+    }
+
+    if (strict_capacity_limit_ &&
+        (e->total_charge > capacity_ || usage_ > capacity_ - e->total_charge)) {
       if (allow_uncharged) {
         e->total_charge = LRUHandle::kUnchargedStandaloneTotalCharge;
       } else {
+        pending.release();
         free(e);
         e = nullptr;
       }
@@ -584,7 +637,7 @@ LRUHandle* LRUCacheShard::CreateStandalone(const Slice& key, uint32_t hash,
     }
   }
 
-  NotifyEvicted(last_reference_list);
+  pending.release();
   return e;
 }
 
@@ -648,7 +701,9 @@ void LRUCacheShard::AppendPrintableOptions(std::string& str) const {
   str.append(buffer);
 }
 
-LRUCache::LRUCache(const LRUCacheOptions& opts) : ShardedCache(opts) {
+LRUCache::LRUCache(const LRUCacheOptions& opts)
+    : ShardedCache(opts),
+      enable_shard_capacity_lending_(opts.enable_shard_capacity_lending) {
   size_t per_shard = GetPerShardCapacity();
   MemoryAllocator* alloc = memory_allocator();
   InitShards([&](LRUCacheShard* cs) {
@@ -658,6 +713,90 @@ LRUCache::LRUCache(const LRUCacheOptions& opts) : ShardedCache(opts) {
                            /* max_upper_hash_bits */ 32 - opts.num_shard_bits,
                            alloc, &eviction_callback_);
   });
+  if (enable_shard_capacity_lending_) SetCapacity(opts.capacity);
+}
+
+Status LRUCache::Insert(const Slice& key, ObjectPtr obj,
+                       const CacheItemHelper* helper, size_t charge,
+                       Handle** handle, Priority priority,
+                       const Slice& compressed, CompressionType type) {
+  auto status = ShardedCache<LRUCacheShard>::Insert(
+      key, obj, helper, charge, handle, priority, compressed, type);
+  if (!enable_shard_capacity_lending_ || !status.IsMemoryLimit() || !handle)
+    return status;
+  const auto hash = LRUCacheShard::ComputeHash(key, hash_seed_);
+  return GetShard(hash).Insert(key, hash, obj, helper, charge,
+                              reinterpret_cast<LRUHandle**>(handle), priority,
+                              this);
+}
+
+Cache::Handle* LRUCache::CreateStandalone(const Slice& key, ObjectPtr obj,
+    const CacheItemHelper* helper, size_t charge, bool allow_uncharged) {
+  auto* handle = ShardedCache<LRUCacheShard>::CreateStandalone(
+      key, obj, helper, charge, allow_uncharged);
+  if (handle || !enable_shard_capacity_lending_ || allow_uncharged) return handle;
+  const auto hash = LRUCacheShard::ComputeHash(key, hash_seed_);
+  return GetShard(hash).CreateStandalone(key, hash, obj, helper, charge,
+                                        allow_uncharged, this);
+}
+
+void LRUCache::LendCapacityLocked(LRUCacheShard* recipient, size_t charge,
+                                autovector<LRUHandle*>* evicted) {
+  if (!strict_capacity_limit_ || charge > capacity_ ||
+      charge > std::numeric_limits<size_t>::max() - recipient->usage_) return;
+  const auto required = recipient->usage_ + charge;
+  for (uint32_t i = 0; i < GetNumShards() && recipient->capacity_ < required; ++i) {
+    auto& donor = GetShard(i);
+    if (&donor == recipient) continue;
+    DMutexLock lock(donor.mutex_);
+    const auto pinned = donor.usage_ - donor.lru_usage_;
+    if (pinned >= donor.capacity_) continue;
+    const auto transfer = std::min(required - recipient->capacity_,
+                                   donor.capacity_ - pinned);
+    const auto old_capacity = donor.capacity_;
+    donor.SetCapacityLocked(old_capacity - transfer);
+    try {
+      donor.EvictFromLRU(0, evicted);
+    } catch (...) {
+      donor.SetCapacityLocked(old_capacity);
+      throw;
+    }
+    recipient->SetCapacityLocked(recipient->capacity_ + transfer);
+  }
+}
+
+void LRUCache::SetCapacity(size_t capacity) {
+  if (!enable_shard_capacity_lending_) {
+    ShardedCache<LRUCacheShard>::SetCapacity(capacity);
+    return;
+  }
+  struct DeferredEvictions {
+    LRUCacheShard* shard;
+    autovector<LRUHandle*> entries;
+    ~DeferredEvictions() noexcept(false) { shard->NotifyEvicted(entries); }
+  } cleanup{&GetShard(0), {}};
+  MutexLock lock(&config_mutex_);
+  capacity_ = capacity;
+  for (uint32_t i = 0; i < GetNumShards(); ++i) {
+    auto& shard = GetShard(i);
+    DMutexLock shard_lock(shard.mutex_);
+    shard.SetCapacityLocked(capacity / GetNumShards() +
+                            (i < capacity % GetNumShards()));
+  }
+  // Install every quota before any eviction-list allocation can throw. An
+  // exceptional shrink may retain old entries, like pinned entries, but can
+  // never leave other shards admitting new work using their previous quota.
+  for (uint32_t i = 0; i < GetNumShards(); ++i) {
+    auto& shard = GetShard(i);
+    DMutexLock shard_lock(shard.mutex_);
+    shard.EvictFromLRU(0, &cleanup.entries);
+  }
+}
+
+void LRUCache::AppendPrintableOptions(std::string& str) const {
+  ShardedCache<LRUCacheShard>::AppendPrintableOptions(str);
+  str.append("    enable_shard_capacity_lending : ");
+  str.append(enable_shard_capacity_lending_ ? "true\n" : "false\n");
 }
 
 Cache::ObjectPtr LRUCache::Value(Handle* handle) {

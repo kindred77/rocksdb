@@ -220,6 +220,9 @@ struct ShardedCacheOptions {
 // HYPERCLOCKCACHE IS NOW GENERALLY RECOMMENDED OVER LRUCACHE. See
 // HyperClockCacheOptions below.
 struct LRUCacheOptions : public ShardedCacheOptions {
+  // Local fork: lend reclaimable strict-cache quota between shards while
+  // preserving total capacity, pin ownership and hash routing. Opt-in only.
+  bool enable_shard_capacity_lending = false;
   // Ratio of cache reserved for high-priority and low-priority entries,
   // respectively. (See Cache::Priority below more information on the levels.)
   // Valid values are between 0 and 1 (inclusive), and the sum of the two
