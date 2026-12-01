@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -682,9 +683,16 @@ int RemoteCompactionThreadPool::GetBackgroundThreads() {
 }
 
 ThreadPool* NewThreadPool(int num_threads) {
-  ThreadPoolImpl* thread_pool = new ThreadPoolImpl();
-  thread_pool->SetBackgroundThreads(num_threads);
-  return thread_pool;
+  auto thread_pool = std::make_unique<ThreadPoolImpl>();
+  try {
+    thread_pool->SetBackgroundThreads(num_threads);
+  } catch (...) {
+    // yihudb: construction may have started only some workers. Explicitly
+    // join them before destroying the owner and propagating startup failure.
+    thread_pool->WaitForJobsAndJoinAllThreads();
+    throw;
+  }
+  return thread_pool.release();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

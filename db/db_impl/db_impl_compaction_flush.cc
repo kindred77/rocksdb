@@ -2058,10 +2058,18 @@ Status DBImpl::CompactFilesImpl(
 Status DBImpl::PauseBackgroundWork() {
   InstrumentedMutexLock guard_lock(&mutex_);
   bg_compaction_paused_++;
-  while (CompactionsScheduled() > 0 || remote_compaction_pool_jobs_ > 0 ||
-         bg_flush_scheduled_ > 0 || bg_wbm_flush_scheduled_ > 0) {
-    TEST_SYNC_POINT("DBImpl::PauseBackgroundWork:Wait");
-    bg_cv_.Wait();
+  try {
+    while (CompactionsScheduled() > 0 || remote_compaction_pool_jobs_ > 0 ||
+           bg_flush_scheduled_ > 0 || bg_wbm_flush_scheduled_ > 0) {
+      TEST_SYNC_POINT("DBImpl::PauseBackgroundWork:Wait");
+      bg_cv_.Wait();
+    }
+  } catch (...) {
+    // YihuDB: undo this call's partial pause before bg_work_paused_ increments.
+    // The mutex is still held. Continue cannot repair a partial pause, and
+    // scheduling work here could throw again while unwinding.
+    --bg_compaction_paused_;
+    throw;
   }
   bg_work_paused_++;
   return Status::OK();
