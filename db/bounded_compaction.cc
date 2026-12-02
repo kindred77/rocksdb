@@ -1,5 +1,6 @@
 // YihuDB: reuse the picker closure; never approximate it in the storage client.
 #include "rocksdb/bounded_compaction.h"
+#include "db/bounded_compaction_internal.h"
 #include <algorithm>
 #include <limits>
 #include <unordered_set>
@@ -42,9 +43,53 @@ bool CanExcludeCleanReclaimFiles(ColumnFamilyData* cfd,
       max_output == storage->num_levels() - 1;
 }
 }  // namespace
+Status EstimateBoundedCompactionMetadataBytesLocked(
+    DBImpl* impl, ColumnFamilyData* cfd, Version* version, uint64_t* bytes) {
+  impl->mutex()->AssertHeld();
+  uint64_t total = 65536;
+  const auto add = [&](uint64_t size, uint64_t copies = 1) {
+    return AddBoundedCompactionMetadataBytes(&total, size, copies);
+  };
+  auto* storage = version->storage_info();
+  const auto& paths = cfd->ioptions().cf_paths;
+  if (paths.empty()) return Status::InvalidArgument("missing CF data path");
+  if (!add(cfd->GetName().size(), 8) ||
+      !add(storage->num_levels(), 2 * sizeof(LevelMetaData)))
+    return Status::MemoryLimit("bounded metadata estimate overflow");
+  // Version::GetColumnFamilyMetaData duplicates internal/user keys, file names
+  // and paths and grows its vectors. Eight copies cover live metadata plus
+  // constructor/growth/aggregate-key temporaries. The fixed per-file allowance
+  // (existing bounded-maintenance accounting) covers closure hash nodes/buckets,
+  // pointer vectors, numeric file-name strings and value plan storage. These
+  // conservative allocation charges are not measured allocator overhead/RSS.
+  for (int level = 0; level < storage->num_levels(); ++level) {
+    for (const auto* file : storage->LevelFiles(level)) {
+      const auto path_id = file->fd.GetPathId();
+      const auto& path = (path_id < paths.size() ? paths[path_id] : paths.back()).path;
+      if (!add(2 * sizeof(SstFileMetaData) + 8192) ||
+          !add(file->smallest.Encode().size(), 8) ||
+          !add(file->largest.Encode().size(), 8) ||
+          !add(path.size(), 8) || !add(file->file_checksum.size(), 8) ||
+          !add(file->file_checksum_func_name.size(), 8))
+        return Status::MemoryLimit("bounded metadata estimate overflow");
+    }
+  }
+  // The same metadata helper also copies every blob descriptor, even if the
+  // selected SST closure contains no blobs. Charge variable checksum strings.
+  for (const auto& blob : storage->GetBlobFiles()) {
+    if (!add(2 * sizeof(BlobMetaData) + 4096) ||
+        !add(paths.front().path.size(), 8) ||
+        !add(blob->GetChecksumMethod().size(), 8) ||
+        !add(blob->GetChecksumValue().size(), 8))
+      return Status::MemoryLimit("bounded metadata estimate overflow");
+  }
+  *bytes = total;
+  return Status::OK();
+}
 Status ProbeBoundedCompactionCandidates(
     DB* db, ColumnFamilyHandle* cf, uint64_t after_seed, uint64_t initial_max,
-    BoundedCompactionProbe* probe, BoundedCompactionPurpose purpose) {
+    BoundedCompactionProbe* probe, BoundedCompactionPurpose purpose,
+    bool include_metadata_estimate) {
   if (!db || !cf || !probe) return Status::InvalidArgument("invalid candidate probe");
   if (purpose != BoundedCompactionPurpose::kRewriteAll &&
       purpose != BoundedCompactionPurpose::kReclaimObsoleteVersions)
@@ -73,7 +118,14 @@ Status ProbeBoundedCompactionCandidates(
       if (level == max_output && in_range(file) && IsCleanReclaimFile(*file))
         ++clean;
   if (clean > eligible) return Status::Corruption("candidate probe subset mismatch");
-  *probe = {initial_max ? initial_max : highest, eligible - clean, clean};
+  uint64_t metadata_bytes = 0;
+  if (include_metadata_estimate) {
+    auto status = EstimateBoundedCompactionMetadataBytesLocked(
+        impl, cfd, cfd->current(), &metadata_bytes);
+    if (!status.ok()) return status;
+  }
+  *probe = {initial_max ? initial_max : highest, eligible - clean, clean,
+            metadata_bytes};
   return Status::OK();
 }
 Status PlanBoundedCompaction(DB* db, ColumnFamilyHandle* cf,
@@ -89,7 +141,17 @@ Status PlanBoundedCompaction(DB* db, ColumnFamilyHandle* cf,
   if (handle->db() != impl) return Status::InvalidArgument("foreign CF handle");
   InstrumentedMutexLock lock(impl->mutex());
   auto* cfd = handle->cfd();
-  auto* version = cfd->current();
+  return PlanBoundedCompactionLocked(impl, cfd, cfd->current(), after_seed,
+                                    initial_max, max_input_bytes, plan, purpose);
+}
+Status PlanBoundedCompactionLocked(
+    DBImpl* impl, ColumnFamilyData* cfd, Version* version,
+    uint64_t after_seed, uint64_t initial_max, uint64_t max_input_bytes,
+    BoundedCompactionPlan* plan, BoundedCompactionPurpose purpose) {
+  impl->mutex()->AssertHeld();
+  if (purpose != BoundedCompactionPurpose::kRewriteAll &&
+      purpose != BoundedCompactionPurpose::kReclaimObsoleteVersions)
+    return Status::InvalidArgument("unknown bounded compaction purpose");
   auto* storage = version->storage_info();
   std::unordered_set<const FileMetaData*> clean_seeds;
   const int max_output = cfd->compaction_picker()->MaxOutputLevel();

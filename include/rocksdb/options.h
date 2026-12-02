@@ -3004,6 +3004,8 @@ Status CreateLoggerFromOptions(const std::string& dbname,
                                const DBOptions& options,
                                std::shared_ptr<Logger>* logger);
 
+struct BoundedCompactionRequest;
+
 // CompactionOptions are used in CompactFiles() call.
 struct CompactionOptions {
   // DEPRECATED: this option is unsafe because it allows the user to set any
@@ -3045,6 +3047,12 @@ struct CompactionOptions {
   // overlapping files.
   // Default: false
   bool allow_trivial_move;
+
+  // YihuDB: optional synchronous native closure selection. Defined in
+  // bounded_compaction.h. Caller owns a fresh request for this call; explicit
+  // input names must be empty and output_level must be -1. Ordinary calls
+  // retain their original behavior. Never retained by a background executor.
+  BoundedCompactionRequest* bounded_request = nullptr;
 
   CompactionOptions()
       : compression(kDisableCompressionOption),

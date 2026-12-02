@@ -15,6 +15,7 @@
 
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/builder.h"
+#include "db/bounded_compaction_internal.h"
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
@@ -1619,8 +1620,27 @@ Status DBImpl::CompactFiles(const CompactionOptions& compact_options,
                             const int output_level, const int output_path_id,
                             std::vector<std::string>* const output_file_names,
                             CompactionJobInfo* compaction_job_info) {
+  auto* bounded = compact_options.bounded_request;
+  const auto reject_preflight = [&](Status status) {
+    if (bounded && bounded->decision == BoundedCompactionDecision::not_entered)
+      bounded->decision = BoundedCompactionDecision::preflight_only;
+    return status;
+  };
   if (column_family == nullptr) {
-    return Status::InvalidArgument("ColumnFamilyHandle must be non-null.");
+    return reject_preflight(
+        Status::InvalidArgument("ColumnFamilyHandle must be non-null."));
+  }
+  if (bounded &&
+      (bounded->decision != BoundedCompactionDecision::not_entered ||
+       !bounded->plan.input_files.empty() || !input_file_names.empty() ||
+       output_level != -1 || !bounded->max_input_bytes ||
+       !bounded->metadata_capacity_bytes ||
+       (bounded->initial_max && bounded->after_seed > bounded->initial_max))) {
+    return reject_preflight(Status::InvalidArgument("invalid bounded CompactFiles request"));
+  }
+  if (bounded &&
+      static_cast_with_check<ColumnFamilyHandleImpl>(column_family)->db() != this) {
+    return reject_preflight(Status::InvalidArgument("foreign bounded CF handle"));
   }
 
   auto cfd =
@@ -1628,8 +1648,21 @@ Status DBImpl::CompactFiles(const CompactionOptions& compact_options,
   assert(cfd);
 
   if (!cfd->is_table_builder_supported()) {
-    return TableBuilderNotSupported(*cfd);
+    return reject_preflight(TableBuilderNotSupported(*cfd));
   }
+
+  const auto permitted = [&]() {
+    mutex_.AssertHeld();
+    if (shutting_down_.load(std::memory_order_acquire))
+      return Status::ShutdownInProgress();
+    if (IsCompactionAborted(cfd))
+      return Status::Incomplete(Status::SubCode::kCompactionAborted);
+    if (manual_compaction_paused_.load(std::memory_order_acquire) > 0 ||
+        (compact_options.canceled &&
+         compact_options.canceled->load(std::memory_order_acquire)))
+      return Status::Incomplete(Status::SubCode::kManualCompactionPaused);
+    return Status::OK();
+  };
 
   {
     InstrumentedMutexLock l(&mutex_);
@@ -1671,40 +1704,71 @@ Status DBImpl::CompactFiles(const CompactionOptions& compact_options,
     InstrumentedMutexLock l(&mutex_);
     auto* current = cfd->current();
     current->Ref();
-
-    s = CompactFilesImpl(compact_options, cfd, current, input_file_names,
-                         output_file_names, output_level, output_path_id,
-                         &job_context, &log_buffer, compaction_job_info);
-
-    current->Unref();
-  }
-
-  // Find and delete obsolete files
-  {
-    InstrumentedMutexLock l(&mutex_);
-    // If !s.ok(), this means that Compaction failed. In that case, we want
-    // to delete all obsolete files we might have created and we force
-    // FindObsoleteFiles(). This is because job_context does not
-    // catch all created files if compaction failed.
-    FindObsoleteFiles(&job_context, !s.ok());
-  }  // release the mutex
-
-  // delete unnecessary files if any, this is done outside the mutex
-  if (job_context.HaveSomethingToClean() ||
-      job_context.HaveSomethingToDelete() || !log_buffer.IsEmpty()) {
-    // Have to flush the info logs before bg_compaction_scheduled_--
-    // because if bg_flush_scheduled_ becomes 0 and the lock is
-    // released, the deconstructor of DB can kick in and destroy all the
-    // states of DB so info_log might not be available after that point.
-    // It also applies to access other states that DB owns.
-    log_buffer.FlushBufferToLog();
-    if (job_context.HaveSomethingToDelete()) {
-      // no mutex is locked here.  No need to Unlock() and Lock() here.
-      PurgeObsoleteFiles(job_context);
+    // Planning/estimate exceptions also release the Version under its mutex.
+    Defer release_current([&]() { current->Unref(); });
+    s = permitted();
+    if (s.ok() && bounded) {
+      uint64_t metadata_bytes = 0;
+      s = EstimateBoundedCompactionMetadataBytesLocked(this, cfd, current,
+                                                      &metadata_bytes);
+      if (s.ok() && metadata_bytes > bounded->metadata_capacity_bytes) {
+        s = Status::MemoryLimit("bounded compaction metadata capacity exceeded");
+      }
+      if (s.ok()) {
+        s = PlanBoundedCompactionLocked(
+            this, cfd, current, bounded->after_seed, bounded->initial_max,
+            bounded->max_input_bytes, &bounded->plan, bounded->purpose);
+      }
+      if (s.ok() && !bounded->plan.input_files.empty()) {
+        // Administrative/caller cancellation may change atomically while the
+        // DB mutex is held. Check again after bounded planning, before reserve.
+        s = permitted();
+      }
+      if (s.ok() && !bounded->plan.input_files.empty()) {
+        // No unlock between native selection and the existing sanitize/picker
+        // registration. Its input/output conflict and disk checks still apply.
+        s = CompactFilesImpl(compact_options, cfd, current,
+                             bounded->plan.input_files, output_file_names,
+                             bounded->plan.output_level, output_path_id,
+                             &job_context, &log_buffer, compaction_job_info);
+      }
+    } else if (s.ok()) {
+      s = CompactFilesImpl(compact_options, cfd, current, input_file_names,
+                           output_file_names, output_level, output_path_id,
+                           &job_context, &log_buffer, compaction_job_info);
     }
-    job_context.Clean();
   }
 
+  // A bounded preflight never created outputs. In particular, a metadata
+  // denial must not force whole-DB AddLiveFiles/GetChildren/purge allocations
+  // after rejecting its admitted metadata capacity. Keep original cleanup for
+  // actual jobs (including submitted errors) and ordinary explicit callers.
+  const bool needs_output_cleanup =
+      !bounded || bounded->decision == BoundedCompactionDecision::submitted;
+  if (needs_output_cleanup) {
+    {
+      InstrumentedMutexLock l(&mutex_);
+      // Failed submitted work can leave outputs outside job_context. Preserve
+      // the original forced discovery in that case.
+      FindObsoleteFiles(&job_context, !s.ok());
+    }
+    // Delete outside the mutex. In-flight compaction ownership remains live
+    // until logs and obsolete files have been handled.
+    if (job_context.HaveSomethingToClean() ||
+        job_context.HaveSomethingToDelete() || !log_buffer.IsEmpty()) {
+      log_buffer.FlushBufferToLog();
+      if (job_context.HaveSomethingToDelete()) {
+        PurgeObsoleteFiles(job_context);
+      }
+      job_context.Clean();
+    }
+  } else if (!log_buffer.IsEmpty()) {
+    log_buffer.FlushBufferToLog();
+  }
+
+  if (bounded && bounded->decision == BoundedCompactionDecision::not_entered) {
+    bounded->decision = BoundedCompactionDecision::preflight_only;
+  }
   return s;
 }
 
@@ -1761,22 +1825,8 @@ Status DBImpl::CompactFilesImpl(
     int output_path_id, JobContext* job_context, LogBuffer* log_buffer,
     CompactionJobInfo* compaction_job_info) {
   mutex_.AssertHeld();
-
-  if (shutting_down_.load(std::memory_order_acquire)) {
-    return Status::ShutdownInProgress();
-  }
-
-  if (IsCompactionAborted(cfd)) {
-    return Status::Incomplete(Status::SubCode::kCompactionAborted);
-  }
-
-  // triggered by DisableManualCompactions or by user-set canceled flag in
-  // CompactionOptions
-  if (manual_compaction_paused_.load(std::memory_order_acquire) > 0 ||
-      (compact_options.canceled &&
-       compact_options.canceled->load(std::memory_order_acquire))) {
-    return Status::Incomplete(Status::SubCode::kManualCompactionPaused);
-  }
+  // CompactFiles checks the shared administrative/cancellation preflight under
+  // this same mutex, immediately before entering this private job body.
 
   std::unordered_set<uint64_t> input_set;
   for (const auto& file_name : input_file_names) {
@@ -1810,12 +1860,36 @@ Status DBImpl::CompactFilesImpl(
     return s;
   }
 
+  if (auto* bounded = compact_options.bounded_request) {
+    uint64_t bytes = 0;
+    uint64_t file_count = 0;
+    for (const auto& inputs : input_files) {
+      for (const auto* file : inputs.files) {
+        if (file->fd.GetFileSize() > bounded->max_input_bytes - bytes)
+          return Status::MemoryLimit("bounded compaction input capacity exceeded");
+        bytes += file->fd.GetFileSize();
+        ++file_count;
+      }
+    }
+    // Same Version/mutex should make sanitize idempotent. Enforce the contract
+    // rather than trusting a silently enlarged closure or undercounted bytes.
+    // SanitizeAndConvert consumes input_set while forming input_files.
+    if (file_count != bounded->plan.input_files.size() ||
+        bytes != bounded->plan.input_bytes)
+      return Status::Aborted("bounded compaction closure changed before reserve");
+  }
+
   for (const auto& inputs : input_files) {
     if (cfd->compaction_picker()->AreFilesInCompaction(inputs.files)) {
       return Status::Aborted(
           "Some of the necessary compaction input "
           "files are already being compacted");
     }
+  }
+  if (compact_options.bounded_request) {
+    // Before reserving disk/job state. A later failure is conservatively an
+    // unknown submitted outcome, including a wrapper failure after this call.
+    compact_options.bounded_request->decision = BoundedCompactionDecision::submitted;
   }
   bool sfm_reserved_compact_space = false;
   // First check if we have enough room to do the compaction
