@@ -27,7 +27,55 @@ bool IsCleanReclaimFile(const FileMetaData& file) {
          !file.being_compacted &&
          file.oldest_blob_file_number == kInvalidBlobFileNumber;
 }
+bool CanExcludeCleanReclaimFiles(ColumnFamilyData* cfd,
+                                VersionStorageInfo* storage, int max_output,
+                                BoundedCompactionPurpose purpose) {
+  const auto& options = cfd->ioptions();
+  const auto& mutable_options = cfd->GetLatestMutableCFOptions();
+  return purpose == BoundedCompactionPurpose::kReclaimObsoleteVersions &&
+      options.compaction_style == kCompactionStyleLevel &&
+      !cfd->AllowIngestBehind() && !options.merge_operator &&
+      !options.compaction_filter && !options.compaction_filter_factory &&
+      mutable_options.preserve_internal_time_seconds == 0 &&
+      mutable_options.preclude_last_level_data_seconds == 0 &&
+      cfd->user_comparator()->timestamp_size() == 0 && max_output > 0 &&
+      max_output == storage->num_levels() - 1;
+}
 }  // namespace
+Status ProbeBoundedCompactionCandidates(
+    DB* db, ColumnFamilyHandle* cf, uint64_t after_seed, uint64_t initial_max,
+    BoundedCompactionProbe* probe, BoundedCompactionPurpose purpose) {
+  if (!db || !cf || !probe) return Status::InvalidArgument("invalid candidate probe");
+  if (purpose != BoundedCompactionPurpose::kRewriteAll &&
+      purpose != BoundedCompactionPurpose::kReclaimObsoleteVersions)
+    return Status::InvalidArgument("unknown bounded compaction purpose");
+  auto* impl = static_cast<DBImpl*>(db->GetRootDB());
+  auto* handle = static_cast<ColumnFamilyHandleImpl*>(cf);
+  if (handle->db() != impl) return Status::InvalidArgument("foreign CF handle");
+  InstrumentedMutexLock lock(impl->mutex());
+  auto* cfd = handle->cfd();
+  auto* storage = cfd->current()->storage_info();
+  const int max_output = cfd->compaction_picker()->MaxOutputLevel();
+  uint64_t highest = 0, eligible = 0, clean = 0;
+  const auto in_range = [&](const FileMetaData* file) {
+    const auto number = file->fd.GetNumber();
+    return number > after_seed && (!initial_max || number <= initial_max);
+  };
+  for (int level = 0; level < storage->num_levels(); ++level)
+    for (const auto* file : storage->LevelFiles(level)) {
+      highest = std::max(highest, file->fd.GetNumber());
+      if (in_range(file)) ++eligible;
+    }
+  // The planner uses this same authoritative subset, policy and file test.
+  // Counting under one mutex/Version avoids temporary pointer containers.
+  if (CanExcludeCleanReclaimFiles(cfd, storage, max_output, purpose))
+    for (const auto& [level, file] : storage->BottommostFiles())
+      if (level == max_output && in_range(file) && IsCleanReclaimFile(*file))
+        ++clean;
+  if (clean > eligible) return Status::Corruption("candidate probe subset mismatch");
+  *probe = {initial_max ? initial_max : highest, eligible - clean, clean};
+  return Status::OK();
+}
 Status PlanBoundedCompaction(DB* db, ColumnFamilyHandle* cf,
                             uint64_t after_seed, uint64_t initial_max, uint64_t max_input_bytes,
                             BoundedCompactionPlan* plan,
@@ -44,17 +92,8 @@ Status PlanBoundedCompaction(DB* db, ColumnFamilyHandle* cf,
   auto* version = cfd->current();
   auto* storage = version->storage_info();
   std::unordered_set<const FileMetaData*> clean_seeds;
-  const auto& options = cfd->ioptions();
-  const auto& mutable_options = cfd->GetLatestMutableCFOptions();
   const int max_output = cfd->compaction_picker()->MaxOutputLevel();
-  if (purpose == BoundedCompactionPurpose::kReclaimObsoleteVersions &&
-      options.compaction_style == kCompactionStyleLevel &&
-      !cfd->AllowIngestBehind() && !options.merge_operator &&
-      !options.compaction_filter && !options.compaction_filter_factory &&
-      mutable_options.preserve_internal_time_seconds == 0 &&
-      mutable_options.preclude_last_level_data_seconds == 0 &&
-      cfd->user_comparator()->timestamp_size() == 0 && max_output > 0 &&
-      max_output == storage->num_levels() - 1) {
+  if (CanExcludeCleanReclaimFiles(cfd, storage, max_output, purpose)) {
     // Reuse native bottommost eligibility. This ephemeral pointer set keeps
     // membership linear overall, rather than rescanning all bottommost files
     // for every seed. It fits the caller's existing whole-CF metadata charge
