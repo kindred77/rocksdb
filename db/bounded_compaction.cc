@@ -9,10 +9,33 @@
 #include "db/version_set.h"
 #include "file/filename.h"
 namespace ROCKSDB_NAMESPACE {
+namespace {
+// A native-compacted, timestamp-free zero-seq file cannot still contain a
+// snapshot-protected newer version: PrepareOutput only zeroes committed,
+// snapshot-visible non-merge entries, and never point/range deletions here.
+// Provenance excludes zero-seq external/import/repair data that did not cross
+// that native invariant. Unknown statistics/policies conservatively rewrite.
+bool IsCleanReclaimFile(const FileMetaData& file) {
+  const auto provenance =
+      DataFileProvenance::DecodeFrom(file.data_file_provenance);
+  return provenance.Encode() == file.data_file_provenance &&
+         provenance.origin == DataFileProvenance::Origin::kCompaction &&
+         !provenance.recorded_by_repair && file.init_stats_from_file &&
+         file.num_entries > 0 && file.num_deletions == 0 &&
+         file.num_range_deletions == 0 && file.fd.smallest_seqno == 0 &&
+         file.fd.largest_seqno == 0 && !file.marked_for_compaction &&
+         !file.being_compacted &&
+         file.oldest_blob_file_number == kInvalidBlobFileNumber;
+}
+}  // namespace
 Status PlanBoundedCompaction(DB* db, ColumnFamilyHandle* cf,
                             uint64_t after_seed, uint64_t initial_max, uint64_t max_input_bytes,
-                            BoundedCompactionPlan* plan) {
+                            BoundedCompactionPlan* plan,
+                            BoundedCompactionPurpose purpose) {
   if (!db || !cf || !plan) return Status::InvalidArgument("invalid closure plan");
+  if (purpose != BoundedCompactionPurpose::kRewriteAll &&
+      purpose != BoundedCompactionPurpose::kReclaimObsoleteVersions)
+    return Status::InvalidArgument("unknown bounded compaction purpose");
   auto* impl = static_cast<DBImpl*>(db->GetRootDB());
   auto* handle = static_cast<ColumnFamilyHandleImpl*>(cf);
   if (handle->db() != impl) return Status::InvalidArgument("foreign CF handle");
@@ -20,6 +43,27 @@ Status PlanBoundedCompaction(DB* db, ColumnFamilyHandle* cf,
   auto* cfd = handle->cfd();
   auto* version = cfd->current();
   auto* storage = version->storage_info();
+  std::unordered_set<const FileMetaData*> clean_seeds;
+  const auto& options = cfd->ioptions();
+  const auto& mutable_options = cfd->GetLatestMutableCFOptions();
+  const int max_output = cfd->compaction_picker()->MaxOutputLevel();
+  if (purpose == BoundedCompactionPurpose::kReclaimObsoleteVersions &&
+      options.compaction_style == kCompactionStyleLevel &&
+      !cfd->AllowIngestBehind() && !options.merge_operator &&
+      !options.compaction_filter && !options.compaction_filter_factory &&
+      mutable_options.preserve_internal_time_seconds == 0 &&
+      mutable_options.preclude_last_level_data_seconds == 0 &&
+      cfd->user_comparator()->timestamp_size() == 0 && max_output > 0 &&
+      max_output == storage->num_levels() - 1) {
+    // Reuse native bottommost eligibility. This ephemeral pointer set keeps
+    // membership linear overall, rather than rescanning all bottommost files
+    // for every seed. It fits the caller's existing whole-CF metadata charge
+    // (which already covers native closure sets/vectors); it is not a cache.
+    clean_seeds.reserve(storage->BottommostFiles().size());
+    for (const auto& [level, file] : storage->BottommostFiles())
+      if (level == max_output && IsCleanReclaimFile(*file))
+        clean_seeds.insert(file);
+  }
   BoundedCompactionPlan result;
   uint64_t highest = 0;
   for (int level = 0; level < storage->num_levels(); ++level)
@@ -29,8 +73,12 @@ Status PlanBoundedCompaction(DB* db, ColumnFamilyHandle* cf,
   for (int level = 0; level < storage->num_levels(); ++level)
     for (const auto* file : storage->LevelFiles(level)) {
       auto number = file->fd.GetNumber();
-      if (number > after_seed && number <= result.initial_max_file_number &&
-          (!result.seed_file_number || number < result.seed_file_number)) {
+      if (number <= after_seed || number > result.initial_max_file_number) continue;
+      if (clean_seeds.count(file)) {
+        ++result.clean_seed_candidates_skipped;
+        continue;
+      }
+      if (!result.seed_file_number || number < result.seed_file_number) {
         result.seed_file_number = number;
         // Remember seed level; prefer the deepest complete budgeted closure.
         result.output_level = level;
@@ -38,7 +86,7 @@ Status PlanBoundedCompaction(DB* db, ColumnFamilyHandle* cf,
     }
   if (!result.seed_file_number) { *plan = std::move(result); return Status::OK(); }
   const int seed_level = result.output_level;
-  for (int level = cfd->compaction_picker()->MaxOutputLevel();
+  for (int level = max_output;
        level >= seed_level; --level) {
     std::unordered_set<uint64_t> numbers{result.seed_file_number};
     std::vector<CompactionInputFiles> inputs;
