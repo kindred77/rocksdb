@@ -217,30 +217,28 @@ DEFINE_SYNC_AND_ASYNC(Status, DBImpl::GetImpl)
   // batch already referenced -- see GetImplOptions::lazy_columns_shared_sv).
   const bool own_super_version =
       get_impl_options.lazy_columns_shared_sv == nullptr;
-  SuperVersion* sv;
+  SuperVersion* sv = nullptr;
+  // Construct the potentially allocating cleanup before checking out the
+  // thread-local SuperVersion. A failed guard construction must not leave
+  // the thread-local slot marked in-use for the next read.
+  Defer sv_cleanup([&] {
+    if (own_super_version && sv != nullptr) {
 #if defined(WITH_COROUTINES)
-  if (own_super_version) {
-    sv = cfd->GetReferencedSuperVersion(this);
-  } else {
-    sv = get_impl_options.lazy_columns_shared_sv;
-  }
-  Defer sv_cleanup([&] {
-    if (own_super_version) {
       CleanupSuperVersion(sv);
+#else
+      ReturnAndCleanupSuperVersion(cfd, sv);
+#endif
     }
   });
-#else
   if (own_super_version) {
+#if defined(WITH_COROUTINES)
+    sv = cfd->GetReferencedSuperVersion(this);
+#else
     sv = GetAndRefSuperVersion(cfd);
+#endif
   } else {
     sv = get_impl_options.lazy_columns_shared_sv;
   }
-  Defer sv_cleanup([&] {
-    if (own_super_version) {
-      ReturnAndCleanupSuperVersion(cfd, sv);
-    }
-  });
-#endif
   if (read_options.timestamp && read_options.timestamp->size() > 0) {
     const Status s =
         FailIfReadCollapsedHistory(cfd, sv, *(read_options.timestamp));
