@@ -518,6 +518,7 @@ void ThreadPoolImpl::Impl::StartBGThreads() {
 void ThreadPoolImpl::Impl::Submit(std::function<void()>&& schedule,
                                   void (*unschedule)(void*),
                                   void* unschedule_arg, void* tag) {
+  std::unique_ptr<BGItem> item;
   std::lock_guard<std::mutex> lock(mu_);
 
   if (exit_all_threads_) {
@@ -535,9 +536,11 @@ void ThreadPoolImpl::Impl::Submit(std::function<void()>&& schedule,
   StartBGThreads();
 
   // Add to priority queue
-  std::unique_ptr<BGItem> item(
-      new BGItem(std::move(schedule), unschedule, unschedule_arg, tag));
+  // Keep caller-owned captures outside this mutex until both allocations have
+  // succeeded. Their deleters can reenter the pool when index growth fails.
+  item.reset(new BGItem(std::function<void()>(), unschedule, unschedule_arg, tag));
   queue_.push_back(std::move(item));
+  queue_.back()->function = std::move(schedule);
   TEST_SYNC_POINT("ThreadPoolImpl::Submit::Enqueue");
 
   queue_len_.store(static_cast<unsigned int>(queue_.size()),
