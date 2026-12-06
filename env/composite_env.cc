@@ -3,9 +3,13 @@
 //  COPYING file in the root directory) and Apache 2.0 License
 //  (found in the LICENSE.Apache file in the root directory).
 //
+#include <stdexcept>
+
 #include "env/composite_env_wrapper.h"
+#include "rocksdb/fixed_thread_pool_env.h"
 #include "rocksdb/utilities/options_type.h"
 #include "util/string_util.h"
+#include "util/threadpool_imp.h"
 
 namespace ROCKSDB_NAMESPACE {
 namespace {
@@ -531,6 +535,108 @@ std::string EnvWrapper::SerializeOptions(const ConfigOptions& config_options,
     result.append("target=").append(target_.env->ToString(config_options));
     return result;
   }
+}
+
+namespace {
+
+class FixedThreadPoolEnv final : public EnvWrapper {
+ public:
+  FixedThreadPoolEnv(const std::shared_ptr<Env>& target,
+                     const std::array<int, Env::TOTAL>& limits)
+      : EnvWrapper(target), limits_(limits) {
+    // EnvWrapper's base constructs legacy adapters. Preserve the target's
+    // actual interfaces so wrapping scheduling does not hide FS capabilities.
+    file_system_ = target->GetFileSystem();
+    system_clock_ = target->GetSystemClock();
+    for (Env::Priority pri : {BOTTOM, LOW, HIGH, READ, USER}) {
+      pools_[pri].SetThreadPriority(pri);
+      pools_[pri].SetHostEnv(this);
+    }
+  }
+  ~FixedThreadPoolEnv() override {
+    for (ThreadPoolImpl& pool : pools_) {
+      pool.WaitForJobsAndJoinAllThreads();
+    }
+  }
+  const char* Name() const override { return "FixedThreadPoolEnv"; }
+  void StartPools() {
+    for (Env::Priority pri : {BOTTOM, LOW, HIGH, READ, USER}) {
+      pools_[pri].SetBackgroundThreads(limits_[pri]);
+    }
+  }
+  void Schedule(void (*function)(void*), void* arg, Priority pri, void* tag,
+                void (*unscheduled)(void*)) override {
+    if (pri < BOTTOM || pri >= TOTAL || limits_[pri] == 0) {
+      throw std::invalid_argument("fixed Env priority is disabled or invalid");
+    }
+    pools_[pri].Schedule(function, arg, tag, unscheduled);
+  }
+  int UnSchedule(void* tag, Priority pri) override {
+    return pools_[pri].UnSchedule(tag);
+  }
+  unsigned int GetThreadPoolQueueLen(Priority pri) const override {
+    return pools_[pri].GetQueueLen();
+  }
+  void SetBackgroundThreads(int, Priority) override {}
+  void IncBackgroundThreadsIfNeeded(int, Priority) override {}
+  int GetBackgroundThreads(Priority pri) override { return limits_[pri]; }
+  int ReserveThreads(int count, Priority pri) override {
+    return pools_[pri].ReserveThreads(count);
+  }
+  int ReleaseThreads(int count, Priority pri) override {
+    return pools_[pri].ReleaseThreads(count);
+  }
+  void LowerThreadPoolIOPriority(Priority pri) override {
+    pools_[pri].LowerIOPriority();
+  }
+  void LowerThreadPoolCPUPriority(Priority pri) override {
+    pools_[pri].LowerCPUPriority(CpuPriority::kLow);
+  }
+  Status LowerThreadPoolCPUPriority(Priority pri, CpuPriority cpu) override {
+#ifdef OS_LINUX
+    pools_[pri].LowerCPUPriority(cpu);
+    return Status::OK();
+#else
+    (void)pri;
+    (void)cpu;
+    return Status::NotSupported("fixed Env CPU priority is not supported");
+#endif
+  }
+
+ protected:
+  Status ConfigureOptions(
+      const ConfigOptions&,
+      const std::unordered_map<std::string, std::string>& options,
+      std::unordered_map<std::string, std::string>*) override {
+    return options.empty()
+               ? Status::OK()
+               : Status::NotSupported("fixed Env cannot be reconfigured");
+  }
+
+ private:
+  const std::array<int, Env::TOTAL> limits_;
+  std::array<ThreadPoolImpl, Env::TOTAL> pools_;
+};
+
+}  // namespace
+
+Status NewFixedThreadPoolEnv(const std::shared_ptr<Env>& target,
+                             const std::array<int, Env::TOTAL>& limits,
+                             std::unique_ptr<Env>* result) {
+  if (!target || !result) {
+    return Status::InvalidArgument("fixed Env requires target and output");
+  }
+  for (int limit : limits) {
+    if (limit < 0) {
+      return Status::InvalidArgument("negative fixed Env thread limit");
+    }
+  }
+  // Prepare an owner before starting workers, including partial startup.
+  std::unique_ptr<FixedThreadPoolEnv> pending(
+      new FixedThreadPoolEnv(target, limits));
+  pending->StartPools();
+  *result = std::move(pending);
+  return Status::OK();
 }
 
 }  // namespace ROCKSDB_NAMESPACE
