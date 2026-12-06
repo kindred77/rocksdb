@@ -19,6 +19,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -41,6 +42,8 @@ namespace {
 // False restores the std::function cancellation representation while keeping
 // allocation-free ownership transfer and its correctness guarantees.
 inline constexpr bool kCompactCancellationStorage = true;
+// False restores one allocation per job, retaining safe cancellation ownership.
+inline constexpr bool kBatchJobNodeStorage = true;
 }  // namespace
 
 void ThreadPoolImpl::PthreadCall(const char* label, int result) {
@@ -191,16 +194,165 @@ struct ThreadPoolImpl::Impl {
   using Cancellation = std::conditional_t<kCompactCancellationStorage,
                                           NativeCancellation,
                                           BoundCancellation>;
+  struct BGItem;
+  struct JobBlock;
+  struct JobStorage;
+  struct JobDeleter {
+    void operator()(BGItem* item) const;
+  };
+  using JobPtr = std::unique_ptr<BGItem, JobDeleter>;
   struct BGItem {
-    BGItem(std::function<void()>&& work, void (*cancel)(void*),
-           void* cancel_arg, void* job_tag)
-        : tag(job_tag),
-          function(std::move(work)),
-          cancellation(cancel, cancel_arg) {}
-    std::unique_ptr<BGItem> next;
+    BGItem() : cancellation(nullptr, nullptr) {}
+    JobPtr next;
+    JobBlock* block = nullptr;
+    BGItem* free_next = nullptr;
     void* tag = nullptr;
     std::function<void()> function;
     Cancellation cancellation;
+  };
+
+  // Stable addresses allow a cancellation batch to own slots independently of
+  // the ready index. Only completely empty blocks enter the retention budget;
+  // partially occupied blocks remain charged at their full allocation size.
+  static constexpr size_t kJobsPerBlock = 32;
+  static constexpr size_t kEmptyBlockBytes = 64 * 1024;
+  struct JobBlock {
+    explicit JobBlock(JobStorage* owner) : storage(owner) {
+      for (BGItem& item : items) {
+        item.block = this;
+        item.free_next = free_head;
+        free_head = &item;
+      }
+    }
+    JobStorage* storage;
+    JobBlock* all_prev = nullptr;
+    JobBlock* all_next = nullptr;
+    JobBlock* available_prev = nullptr;
+    JobBlock* available_next = nullptr;
+    BGItem* free_head = nullptr;
+    size_t free_count = kJobsPerBlock;
+    std::array<BGItem, kJobsPerBlock> items;
+  };
+  struct JobStorage {
+    // This is the original pool mutex, not an additional per-job lock. A
+    // detached slot keeps the storage (and mutex) alive after Impl retires.
+    std::mutex mutex;
+    bool owner_alive = true;  // Active blocks outlive the Impl owner.
+    JobBlock* blocks = nullptr;
+    JobBlock* available = nullptr;
+    size_t empty_bytes = 0;
+
+    ~JobStorage() {
+      assert(!owner_alive && blocks == nullptr);
+    }
+    void AddAvailable(JobBlock* block) {
+      block->available_next = available;
+      if (available) {
+        available->available_prev = block;
+      }
+      available = block;
+    }
+    void RemoveAvailable(JobBlock* block) {
+      if (block->available_prev) {
+        block->available_prev->available_next = block->available_next;
+      } else {
+        available = block->available_next;
+      }
+      if (block->available_next) {
+        block->available_next->available_prev = block->available_prev;
+      }
+      block->available_prev = nullptr;
+      block->available_next = nullptr;
+    }
+    void DeleteEmpty(JobBlock* block) {
+      assert(block->free_count == kJobsPerBlock);
+      RemoveAvailable(block);
+      if (block->all_prev) {
+        block->all_prev->all_next = block->all_next;
+      } else {
+        blocks = block->all_next;
+      }
+      if (block->all_next) {
+        block->all_next->all_prev = block->all_prev;
+      }
+      empty_bytes -= sizeof(JobBlock);
+      delete block;
+    }
+    void ClearEmptyLocked() {
+      JobBlock* block = blocks;
+      while (block) {
+        JobBlock* next = block->all_next;
+        if (block->free_count == kJobsPerBlock) {
+          DeleteEmpty(block);
+        }
+        block = next;
+      }
+    }
+    JobPtr AcquireLocked() {
+      if (!kBatchJobNodeStorage) {
+        return JobPtr(new BGItem());
+      }
+      if (!available) {
+        JobBlock* block = new JobBlock(this);
+        block->all_next = blocks;
+        if (blocks) {
+          blocks->all_prev = block;
+        }
+        blocks = block;
+        AddAvailable(block);
+        empty_bytes += sizeof(JobBlock);
+      }
+      JobBlock* block = available;
+      if (block->free_count == kJobsPerBlock) {
+        empty_bytes -= sizeof(JobBlock);
+      }
+      BGItem* item = block->free_head;
+      block->free_head = item->free_next;
+      item->free_next = nullptr;
+      if (--block->free_count == 0) {
+        RemoveAvailable(block);
+      }
+      return JobPtr(item);
+    }
+    // The caller holds mutex and has already retired the user function outside
+    // it, or swapped the sole function into a local owner for normal dispatch.
+    bool RecycleEmptyLocked(BGItem* item) {
+      assert(!item->function && !item->next);
+      if (!item->block) {
+        delete item;
+        return false;
+      }
+      item->tag = nullptr;
+      item->cancellation = Cancellation(nullptr, nullptr);
+      JobBlock* block = item->block;
+      if (block->free_count == 0) {
+        AddAvailable(block);
+      }
+      item->free_next = block->free_head;
+      block->free_head = item;
+      if (++block->free_count == kJobsPerBlock) {
+        empty_bytes += sizeof(JobBlock);
+        if (!owner_alive || empty_bytes > kEmptyBlockBytes) {
+          DeleteEmpty(block);
+        }
+        return !owner_alive && blocks == nullptr;
+      }
+      return false;
+    }
+  };
+  struct StorageDeleter {
+    void operator()(JobStorage* storage) const {
+      bool last;
+      {
+        std::lock_guard<std::mutex> lock(storage->mutex);
+        storage->owner_alive = false;
+        storage->ClearEmptyLocked();
+        last = storage->blocks == nullptr;
+      }
+      if (last) {
+        delete storage;
+      }
+    }
   };
 
   // A cancellation batch owns the original nodes without allocating callback
@@ -216,7 +368,7 @@ struct ThreadPoolImpl::Impl {
     }
     bool empty() const { return head_ == nullptr; }
     size_t size() const { return size_; }
-    void PushBack(std::unique_ptr<BGItem> item) {
+    void PushBack(JobPtr item) {
       assert(item && !item->next);
       BGItem* tail = item.get();
       if (tail_) {
@@ -227,9 +379,9 @@ struct ThreadPoolImpl::Impl {
       tail_ = tail;
       ++size_;
     }
-    std::unique_ptr<BGItem> PopFront() {
+    JobPtr PopFront() {
       assert(head_);
-      std::unique_ptr<BGItem> item = std::move(head_);
+      JobPtr item = std::move(head_);
       head_ = std::move(item->next);
       if (!head_) {
         tail_ = nullptr;
@@ -238,17 +390,39 @@ struct ThreadPoolImpl::Impl {
       return item;
     }
    private:
-    std::unique_ptr<BGItem> head_;
+    JobPtr head_;
     BGItem* tail_ = nullptr;
     size_t size_ = 0;
   };
-  using BGQueue = std::deque<std::unique_ptr<BGItem>>;
+  // Declared before queue_: queued owners retire before the Impl storage owner.
+  std::unique_ptr<JobStorage, StorageDeleter> storage_;
+  using BGQueue = std::deque<JobPtr>;
   BGQueue queue_;
 
-  std::mutex mu_;
+  std::mutex& mu_;
   std::condition_variable bgsignal_;
   std::vector<port::Thread> bgthreads_;
 };
+
+void ThreadPoolImpl::Impl::JobDeleter::operator()(BGItem* item) const {
+  assert(!item->next);
+  // A user capture may reenter or retire its pool. Its borrowed slot keeps the
+  // storage alive until capture retirement finishes outside the storage mutex.
+  item->function = {};
+  if (!item->block) {
+    delete item;
+    return;
+  }
+  JobStorage* storage = item->block->storage;
+  bool last;
+  {
+    std::lock_guard<std::mutex> lock(storage->mutex);
+    last = storage->RecycleEmptyLocked(item);
+  }
+  if (last) {
+    delete storage;
+  }
+}
 
 inline ThreadPoolImpl::Impl::Impl()
     : low_io_priority_(false),
@@ -261,8 +435,9 @@ inline ThreadPoolImpl::Impl::Impl()
       num_waiting_threads_(0),
       exit_all_threads_(false),
       wait_for_jobs_to_complete_(false),
+      storage_(new JobStorage()),
       queue_(),
-      mu_(),
+      mu_(storage_->mutex),
       bgsignal_(),
       bgthreads_() {}
 
@@ -290,6 +465,8 @@ void ThreadPoolImpl::Impl::JoinThreads(bool wait_for_jobs_to_complete) {
 
   bgthreads_.clear();
 
+  lock.lock();
+  storage_->ClearEmptyLocked();
   exit_all_threads_ = false;
   wait_for_jobs_to_complete_ = false;
 }
@@ -354,10 +531,13 @@ void ThreadPoolImpl::Impl::BGThread(size_t thread_id) {
       break;
     }
 
-    std::unique_ptr<BGItem> item = std::move(queue_.front());
+    JobPtr item = std::move(queue_.front());
     queue_.pop_front();
-    std::function<void()> func = std::move(item->function);
-    item.reset();
+    std::function<void()> func;
+    func.swap(item->function);
+    const bool last_storage_owner = storage_->RecycleEmptyLocked(item.release());
+    assert(!last_storage_owner);
+    (void)last_storage_owner;
 
     queue_len_.store(static_cast<unsigned int>(queue_.size()),
                      std::memory_order_relaxed);
@@ -518,7 +698,7 @@ void ThreadPoolImpl::Impl::StartBGThreads() {
 void ThreadPoolImpl::Impl::Submit(std::function<void()>&& schedule,
                                   void (*unschedule)(void*),
                                   void* unschedule_arg, void* tag) {
-  std::unique_ptr<BGItem> item;
+  JobPtr item;
   std::lock_guard<std::mutex> lock(mu_);
 
   if (exit_all_threads_) {
@@ -538,7 +718,9 @@ void ThreadPoolImpl::Impl::Submit(std::function<void()>&& schedule,
   // Add to priority queue
   // Keep caller-owned captures outside this mutex until both allocations have
   // succeeded. Their deleters can reenter the pool when index growth fails.
-  item.reset(new BGItem(std::function<void()>(), unschedule, unschedule_arg, tag));
+  item = storage_->AcquireLocked();
+  item->tag = tag;
+  item->cancellation = Cancellation(unschedule, unschedule_arg);
   queue_.push_back(std::move(item));
   queue_.back()->function = std::move(schedule);
   TEST_SYNC_POINT("ThreadPoolImpl::Submit::Enqueue");
@@ -592,7 +774,7 @@ int ThreadPoolImpl::Impl::UnSchedule(void* arg) {
 
   // Run unschedule functions outside the mutex
   while (!candidates.empty()) {
-    std::unique_ptr<BGItem> item = candidates.PopFront();
+    JobPtr item = candidates.PopFront();
     item->cancellation();
   }
 
