@@ -28,6 +28,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "monitoring/thread_status_util.h"
@@ -36,6 +37,11 @@
 #include "util/string_util.h"
 
 namespace ROCKSDB_NAMESPACE {
+namespace {
+// False restores the std::function cancellation representation while keeping
+// allocation-free ownership transfer and its correctness guarantees.
+inline constexpr bool kCompactCancellationStorage = true;
+}  // namespace
 
 void ThreadPoolImpl::PthreadCall(const char* label, int result) {
   if (result != 0) {
@@ -73,7 +79,7 @@ struct ThreadPoolImpl::Impl {
   void StartBGThreads();
 
   void Submit(std::function<void()>&& schedule,
-              std::function<void()>&& unschedule, void* tag);
+              void (*unschedule)(void*), void* unschedule_arg, void* tag);
 
   int UnSchedule(void* arg);
 
@@ -158,13 +164,85 @@ struct ThreadPoolImpl::Impl {
   bool wait_for_jobs_to_complete_;
 
   // Entry per Schedule()/Submit() call
+  struct NativeCancellation {
+    NativeCancellation(void (*cancel)(void*), void* cancel_arg)
+        : function(cancel), arg(cancel_arg) {}
+    void operator()() const {
+      if (function) {
+        function(arg);
+      }
+    }
+    void (*function)(void*);
+    void* arg;
+  };
+  struct BoundCancellation {
+    BoundCancellation(void (*cancel)(void*), void* cancel_arg) {
+      if (cancel) {
+        function = std::bind(cancel, cancel_arg);
+      }
+    }
+    void operator()() const {
+      if (function) {
+        function();
+      }
+    }
+    std::function<void()> function;
+  };
+  using Cancellation = std::conditional_t<kCompactCancellationStorage,
+                                          NativeCancellation,
+                                          BoundCancellation>;
   struct BGItem {
+    BGItem(std::function<void()>&& work, void (*cancel)(void*),
+           void* cancel_arg, void* job_tag)
+        : tag(job_tag),
+          function(std::move(work)),
+          cancellation(cancel, cancel_arg) {}
+    std::unique_ptr<BGItem> next;
     void* tag = nullptr;
     std::function<void()> function;
-    std::function<void()> unschedFunction;
+    Cancellation cancellation;
   };
 
-  using BGQueue = std::deque<BGItem>;
+  // A cancellation batch owns the original nodes without allocating callback
+  // storage. The ready FIFO retains a compact deque index for independent tag
+  // loads instead of a pointer-dependent walk through unrelated clients.
+  class DetachedJobs {
+   public:
+    ~DetachedJobs() {
+      // Destroy long backlogs iteratively, not through a unique_ptr chain.
+      while (!empty()) {
+        PopFront();
+      }
+    }
+    bool empty() const { return head_ == nullptr; }
+    size_t size() const { return size_; }
+    void PushBack(std::unique_ptr<BGItem> item) {
+      assert(item && !item->next);
+      BGItem* tail = item.get();
+      if (tail_) {
+        tail_->next = std::move(item);
+      } else {
+        head_ = std::move(item);
+      }
+      tail_ = tail;
+      ++size_;
+    }
+    std::unique_ptr<BGItem> PopFront() {
+      assert(head_);
+      std::unique_ptr<BGItem> item = std::move(head_);
+      head_ = std::move(item->next);
+      if (!head_) {
+        tail_ = nullptr;
+      }
+      --size_;
+      return item;
+    }
+   private:
+    std::unique_ptr<BGItem> head_;
+    BGItem* tail_ = nullptr;
+    size_t size_ = 0;
+  };
+  using BGQueue = std::deque<std::unique_ptr<BGItem>>;
   BGQueue queue_;
 
   std::mutex mu_;
@@ -276,8 +354,10 @@ void ThreadPoolImpl::Impl::BGThread(size_t thread_id) {
       break;
     }
 
-    auto func = std::move(queue_.front().function);
+    std::unique_ptr<BGItem> item = std::move(queue_.front());
     queue_.pop_front();
+    std::function<void()> func = std::move(item->function);
+    item.reset();
 
     queue_len_.store(static_cast<unsigned int>(queue_.size()),
                      std::memory_order_relaxed);
@@ -436,8 +516,8 @@ void ThreadPoolImpl::Impl::StartBGThreads() {
 }
 
 void ThreadPoolImpl::Impl::Submit(std::function<void()>&& schedule,
-                                  std::function<void()>&& unschedule,
-                                  void* tag) {
+                                  void (*unschedule)(void*),
+                                  void* unschedule_arg, void* tag) {
   std::lock_guard<std::mutex> lock(mu_);
 
   if (exit_all_threads_) {
@@ -455,12 +535,10 @@ void ThreadPoolImpl::Impl::Submit(std::function<void()>&& schedule,
   StartBGThreads();
 
   // Add to priority queue
-  queue_.push_back(BGItem());
+  std::unique_ptr<BGItem> item(
+      new BGItem(std::move(schedule), unschedule, unschedule_arg, tag));
+  queue_.push_back(std::move(item));
   TEST_SYNC_POINT("ThreadPoolImpl::Submit::Enqueue");
-  auto& item = queue_.back();
-  item.tag = tag;
-  item.function = std::move(schedule);
-  item.unschedFunction = std::move(unschedule);
 
   queue_len_.store(static_cast<unsigned int>(queue_.size()),
                    std::memory_order_relaxed);
@@ -478,14 +556,15 @@ void ThreadPoolImpl::Impl::Submit(std::function<void()>&& schedule,
 int ThreadPoolImpl::Impl::UnSchedule(void* arg) {
   int count = 0;
 
-  std::vector<std::function<void()>> candidates;
+  DetachedJobs candidates;
   {
     std::lock_guard<std::mutex> lock(mu_);
 
-    // Remove from priority queue
-    BGQueue::iterator it = queue_.begin();
-    while (it != queue_.end()) {
-      if (arg == (*it).tag) {
+    // Stable pointer compaction visits each index once. Repeated middle erase
+    // would move peers once per match and make mixed-tag cancellation quadratic.
+    BGQueue::iterator kept_end = queue_.begin();
+    for (BGQueue::iterator it = queue_.begin(); it != queue_.end(); ++it) {
+      if ((*it)->tag == arg) {
 #ifndef NDEBUG
         std::function<void()> before_remove;
         TEST_SYNC_POINT_CALLBACK("ThreadPoolImpl::UnSchedule:BeforeRemove",
@@ -494,22 +573,24 @@ int ThreadPoolImpl::Impl::UnSchedule(void* arg) {
           before_remove();
         }
 #endif
-        if (it->unschedFunction) {
-          candidates.push_back(std::move(it->unschedFunction));
-        }
-        it = queue_.erase(it);
-        count++;
+        candidates.PushBack(std::move(*it));
+        ++count;
       } else {
-        ++it;
+        if (kept_end != it) {
+          *kept_end = std::move(*it);
+        }
+        ++kept_end;
       }
     }
+    queue_.erase(kept_end, queue_.end());
     queue_len_.store(static_cast<unsigned int>(queue_.size()),
                      std::memory_order_relaxed);
   }
 
   // Run unschedule functions outside the mutex
-  for (auto& f : candidates) {
-    f();
+  while (!candidates.empty()) {
+    std::unique_ptr<BGItem> item = candidates.PopFront();
+    item->cancellation();
   }
 
   return count;
@@ -549,21 +630,16 @@ void ThreadPoolImpl::IncBackgroundThreadsIfNeeded(int num) {
 
 void ThreadPoolImpl::SubmitJob(const std::function<void()>& job) {
   auto copy(job);
-  impl_->Submit(std::move(copy), std::function<void()>(), nullptr);
+  impl_->Submit(std::move(copy), nullptr, nullptr, nullptr);
 }
 
 void ThreadPoolImpl::SubmitJob(std::function<void()>&& job) {
-  impl_->Submit(std::move(job), std::function<void()>(), nullptr);
+  impl_->Submit(std::move(job), nullptr, nullptr, nullptr);
 }
 
 void ThreadPoolImpl::Schedule(void (*function)(void* arg1), void* arg,
                               void* tag, void (*unschedFunction)(void* arg)) {
-  if (unschedFunction == nullptr) {
-    impl_->Submit(std::bind(function, arg), std::function<void()>(), tag);
-  } else {
-    impl_->Submit(std::bind(function, arg), std::bind(unschedFunction, arg),
-                  tag);
-  }
+  impl_->Submit(std::bind(function, arg), unschedFunction, arg, tag);
 }
 
 int ThreadPoolImpl::UnSchedule(void* arg) { return impl_->UnSchedule(arg); }
