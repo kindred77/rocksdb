@@ -43,6 +43,12 @@ class CacheReservationManager {
   // `UpdateCacheReservation` function
   virtual Status UpdateCacheReservation(std::size_t memory_used_delta,
                                         bool increase) = 0;
+  // Admit incremental usage only on success. A non-OK Status or exception
+  // preserves existing usage and pins, including delayed-decrease slack.
+  // Zero is a no-op. Overflow is rejected without changing the reservation.
+  // Release admitted usage through UpdateCacheReservation; this does not
+  // allocate a per-admission lifetime handle.
+  virtual Status TryReserveMemory(std::size_t incremental_memory_used) = 0;
   virtual Status MakeCacheReservation(
       std::size_t incremental_memory_used,
       std::unique_ptr<CacheReservationManager::CacheReservationHandle>*
@@ -136,6 +142,8 @@ class CacheReservationManagerImpl
   //         On keeping dummy entries the same, it always returns Status::OK().
   Status UpdateCacheReservation(std::size_t new_memory_used) override;
 
+  Status TryReserveMemory(std::size_t incremental_memory_used) override;
+
   Status UpdateCacheReservation(std::size_t /* memory_used_delta */,
                                 bool /* increase */) override {
     return Status::NotSupported();
@@ -215,6 +223,7 @@ class CacheReservationManagerImpl
   Status ReleaseCacheReservation(std::size_t incremental_memory_used);
   Status IncreaseCacheReservation(std::size_t new_mem_used);
   Status DecreaseCacheReservation(std::size_t new_mem_used);
+  void RestoreReservation(std::size_t handle_count, std::size_t allocated);
 
   using CacheInterface = PlaceholderSharedCacheInterface<R>;
   CacheInterface cache_;
@@ -276,6 +285,11 @@ class ConcurrentCacheReservationManager
   inline Status UpdateCacheReservation(std::size_t new_memory_used) override {
     std::lock_guard<std::mutex> lock(cache_res_mgr_mu_);
     return cache_res_mgr_->UpdateCacheReservation(new_memory_used);
+  }
+
+  inline Status TryReserveMemory(std::size_t incremental_memory_used) override {
+    std::lock_guard<std::mutex> lock(cache_res_mgr_mu_);
+    return cache_res_mgr_->TryReserveMemory(incremental_memory_used);
   }
 
   inline Status UpdateCacheReservation(std::size_t memory_used_delta,

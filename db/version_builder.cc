@@ -1286,14 +1286,28 @@ class VersionBuilder::Rep : public MutableScalars {
       del_files.erase(del_it);
     }
 
-    FileMetaData* const f = new FileMetaData(meta);
+    // Until added_files owns the file, both its allocation and any admitted
+    // charge belong to this local owner. Container growth can throw as well.
+    struct PendingFileDeleter {
+      Rep* builder;
+      bool charged;
+      void operator()(FileMetaData* file) const {
+        if (charged) {
+          builder->UnrefFile(file);
+        } else {
+          delete file;
+        }
+      }
+    };
+    std::unique_ptr<FileMetaData, PendingFileDeleter> pending(
+        new FileMetaData(meta), PendingFileDeleter{this, false});
+    FileMetaData* const f = pending.get();
     f->refs = 1;
 
     if (file_metadata_cache_res_mgr_) {
-      Status s = file_metadata_cache_res_mgr_->UpdateCacheReservation(
-          f->ApproximateMemoryUsage(), true /* increase */);
+      Status s = file_metadata_cache_res_mgr_->TryReserveMemory(
+          f->ApproximateMemoryUsage());
       if (!s.ok()) {
-        delete f;
         s = Status::MemoryLimit(
             "Can't allocate " +
             kCacheEntryRoleToCamelString[lossless_cast<std::uint32_t>(
@@ -1303,11 +1317,15 @@ class VersionBuilder::Rep : public MutableScalars {
             "cache capacity");
         return s;
       }
+      pending.get_deleter().charged = true;
     }
 
     auto& add_files = level_state.added_files;
     assert(add_files.find(file_number) == add_files.end());
-    add_files.emplace(file_number, f);
+    if (!add_files.emplace(file_number, f).second) {
+      return Status::Corruption("Duplicate added file metadata");
+    }
+    pending.release();
 
     const uint64_t blob_file_number = f->oldest_blob_file_number;
 

@@ -575,6 +575,64 @@ TEST_F(CacheReservationManagerTest, NonOkStatusStillReturnsReleaseHandle) {
   held.reset();
   EXPECT_EQ(small->GetPinnedUsage(), 0);
 }
+TEST_F(CacheReservationManagerTest, AdmissionRestoresPartialGrowthAndSlack) {
+  for (bool delayed : {false, true}) {
+    std::shared_ptr<Cache> small =
+        NewLRUCache(3 * kSizeDummyEntry + kMetaDataChargeOverhead, 0, true);
+    std::shared_ptr<CacheReservationManagerImpl<CacheEntryRole::kMisc>> core =
+        std::make_shared<CacheReservationManagerImpl<CacheEntryRole::kMisc>>(
+            small, delayed);
+    std::shared_ptr<ConcurrentCacheReservationManager> manager =
+        std::make_shared<ConcurrentCacheReservationManager>(core);
+    ASSERT_OK(manager->UpdateCacheReservation(2 * kSizeDummyEntry));
+    ASSERT_OK(manager->UpdateCacheReservation(7 * kSizeDummyEntry / 4));
+    const std::size_t before = manager->GetTotalMemoryUsed();
+    const std::size_t reserved = manager->GetTotalReservedCacheSize();
+    const std::size_t pinned = small->GetPinnedUsage();
+    Status rejected = manager->TryReserveMemory(4 * kSizeDummyEntry);
+    EXPECT_EQ(rejected.code(), Status::kAborted);
+    EXPECT_EQ(rejected.subcode(), Status::kMemoryLimit);
+    EXPECT_EQ(manager->GetTotalMemoryUsed(), before);
+    EXPECT_EQ(manager->GetTotalReservedCacheSize(), reserved);
+    EXPECT_EQ(small->GetPinnedUsage(), pinned);
+    ASSERT_OK(manager->TryReserveMemory(0));
+    rejected = manager->TryReserveMemory(
+        std::numeric_limits<std::size_t>::max());
+    EXPECT_EQ(rejected.code(), Status::kInvalidArgument);
+    EXPECT_EQ(manager->GetTotalMemoryUsed(), before);
+    EXPECT_EQ(small->GetPinnedUsage(), pinned);
+    small->SetCapacity(kCacheCapacity);
+    ASSERT_OK(manager->TryReserveMemory(4 * kSizeDummyEntry));
+    EXPECT_EQ(manager->GetTotalMemoryUsed(), before + 4 * kSizeDummyEntry);
+    ASSERT_OK(manager->UpdateCacheReservation(4 * kSizeDummyEntry, false));
+    EXPECT_EQ(manager->GetTotalMemoryUsed(), before);
+    ASSERT_OK(manager->UpdateCacheReservation(0));
+    EXPECT_EQ(small->GetPinnedUsage(), 0);
+  }
+}
+
+TEST_F(CacheReservationManagerTest, AdmissionExceptionPreservesExistingUsage) {
+  std::shared_ptr<AllocationThrowCache> throwing =
+      std::make_shared<AllocationThrowCache>(NewLRUCache(kCacheCapacity, 0));
+  std::shared_ptr<CacheReservationManagerImpl<CacheEntryRole::kMisc>> core =
+      std::make_shared<CacheReservationManagerImpl<CacheEntryRole::kMisc>>(
+          throwing);
+  ASSERT_OK(core->TryReserveMemory(128));
+  const std::size_t pinned = throwing->GetPinnedUsage();
+  throwing->ThrowAfter(1);
+  EXPECT_THROW(
+      {
+        Status attempted = core->TryReserveMemory(3 * kSizeDummyEntry);
+        EXPECT_OK(attempted);
+      },
+      std::bad_alloc);
+  EXPECT_EQ(core->GetTotalMemoryUsed(), 128);
+  EXPECT_EQ(core->GetTotalReservedCacheSize(), kSizeDummyEntry);
+  EXPECT_EQ(throwing->GetPinnedUsage(), pinned);
+  ASSERT_OK(core->TryReserveMemory(3 * kSizeDummyEntry));
+  ASSERT_OK(core->UpdateCacheReservation(0));
+  EXPECT_EQ(throwing->GetPinnedUsage(), 0);
+}
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

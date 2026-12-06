@@ -96,6 +96,31 @@ Status CacheReservationManagerImpl<R>::UpdateCacheReservation(
 }
 
 template <CacheEntryRole R>
+Status CacheReservationManagerImpl<R>::TryReserveMemory(
+    std::size_t incremental_memory_used) {
+  if (incremental_memory_used == 0) {
+    return Status::OK();
+  }
+  const std::size_t previous_memory_used = memory_used_;
+  if (incremental_memory_used >
+      std::numeric_limits<std::size_t>::max() - previous_memory_used) {
+    return Status::InvalidArgument("cache reservation usage overflow");
+  }
+  const std::size_t original_count = dummy_handles_.size();
+  const std::size_t original_allocated =
+      cache_allocated_size_.load(std::memory_order_relaxed);
+  // Existing Update records observed usage even on a non-OK Status. Admission
+  // instead restores only its own growth, without trimming older slack.
+  Status s =
+      UpdateCacheReservation(previous_memory_used + incremental_memory_used);
+  if (!s.ok()) {
+    RestoreReservation(original_count, original_allocated);
+    memory_used_ = previous_memory_used;
+  }
+  return s;
+}
+
+template <CacheEntryRole R>
 Status CacheReservationManagerImpl<R>::MakeCacheReservation(
     std::size_t incremental_memory_used,
     std::unique_ptr<CacheReservationManager::CacheReservationHandle>* handle) {
@@ -163,14 +188,20 @@ Status CacheReservationManagerImpl<R>::IncreaseCacheReservation(
   } catch (...) {
     // Remove only this growth attempt's pins, including a partial multi-entry
     // increase. Older reservations and delayed-decrease slack stay intact.
-    while (dummy_handles_.size() > original_count) {
-      cache_.ReleaseAndEraseIfLastRef(dummy_handles_.back());
-      dummy_handles_.pop_back();
-    }
-    cache_allocated_size_.store(original_allocated, std::memory_order_relaxed);
+    RestoreReservation(original_count, original_allocated);
     throw;
   }
   return return_status;
+}
+
+template <CacheEntryRole R>
+void CacheReservationManagerImpl<R>::RestoreReservation(
+    std::size_t handle_count, std::size_t allocated) {
+  while (dummy_handles_.size() > handle_count) {
+    cache_.ReleaseAndEraseIfLastRef(dummy_handles_.back());
+    dummy_handles_.pop_back();
+  }
+  cache_allocated_size_.store(allocated, std::memory_order_relaxed);
 }
 
 template <CacheEntryRole R>
