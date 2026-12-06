@@ -3045,34 +3045,77 @@ InternalIterator* DBImpl::NewInternalIterator(const ReadOptions& read_options,
                              allow_unprepared_value);
 }
 
+namespace {
+// A purge worker and an inline caller both release their registration while
+// holding the DB mutex. The caller pin survives the worker's completion signal.
+class PurgeCompletion {
+ public:
+  PurgeCompletion(int& count, InstrumentedMutex& mutex,
+                  InstrumentedCondVar& changed)
+      : count_(count), mutex_(mutex), changed_(changed) {}
+  ~PurgeCompletion() {
+    mutex_.AssertHeld();
+    assert(count_ > 0);
+    --count_;
+    changed_.SignalAll();
+  }
+  PurgeCompletion(const PurgeCompletion&) = delete;
+  PurgeCompletion& operator=(const PurgeCompletion&) = delete;
+
+ private:
+  int& count_;
+  InstrumentedMutex& mutex_;
+  InstrumentedCondVar& changed_;
+};
+}  // namespace
+
 void DBImpl::SchedulePurge() {
   mutex_.AssertHeld();
   assert(opened_successfully_);
 
-  // Purge operations are put into High priority queue
-  bg_purge_scheduled_++;
-  env_->Schedule(&DBImpl::BGWorkPurge, this, Env::Priority::HIGH, nullptr);
+  try {
+    // The worker cannot enter this DB until mutex_ is released.
+    env_->Schedule(&DBImpl::BGWorkPurge, this, Env::Priority::HIGH, nullptr);
+    ++bg_purge_scheduled_;
+    return;
+  } catch (...) {
+    // Rejected cleanup must still retire references and obsolete files. It
+    // cannot depend on another allocation in the already constrained queue.
+  }
+  // One registration belongs to the inline worker; the second pins this
+  // caller across its temporary unlock and subsequent mutex reacquisition.
+  // Otherwise worker completion could allow Close to destroy this DB first.
+  bg_purge_scheduled_ += 2;
+  PurgeCompletion caller(bg_purge_scheduled_, mutex_, bg_cv_);
+  {
+    InstrumentedMutexUnlock unlocked(&mutex_);
+    BackgroundCallPurge();
+  }
 }
 
 void DBImpl::BackgroundCallPurge() {
   TEST_SYNC_POINT("DBImpl::BackgroundCallPurge:beforeMutexLock");
-  mutex_.Lock();
+  InstrumentedMutexLock locked(&mutex_);
+  assert(bg_purge_scheduled_ > 0);
+  PurgeCompletion completed(bg_purge_scheduled_, mutex_, bg_cv_);
 
   while (!wals_to_free_queue_.empty()) {
     assert(!wals_to_free_queue_.empty());
     log::Writer* log_writer = *(wals_to_free_queue_.begin());
     wals_to_free_queue_.pop_front();
-    mutex_.Unlock();
-    delete log_writer;
-    mutex_.Lock();
+    {
+      InstrumentedMutexUnlock unlocked(&mutex_);
+      delete log_writer;
+    }
   }
   while (!superversions_to_free_queue_.empty()) {
     assert(!superversions_to_free_queue_.empty());
     SuperVersion* sv = superversions_to_free_queue_.front();
     superversions_to_free_queue_.pop_front();
-    mutex_.Unlock();
-    delete sv;
-    mutex_.Lock();
+    {
+      InstrumentedMutexUnlock unlocked(&mutex_);
+      delete sv;
+    }
   }
 
   assert(bg_purge_scheduled_ > 0);
@@ -3092,23 +3135,16 @@ void DBImpl::BackgroundCallPurge() {
 
     purge_files_.erase(it);
 
-    mutex_.Unlock();
-    if (type == kBlobFile && ShouldKeepBlobFileDuringPurge(number, fname)) {
-      mutex_.Lock();
-      continue;
+    {
+      InstrumentedMutexUnlock unlocked(&mutex_);
+      if (type == kBlobFile && ShouldKeepBlobFileDuringPurge(number, fname)) {
+        continue;
+      }
+      DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
     }
-    DeleteObsoleteFileImpl(job_id, fname, dir_to_sync, type, number);
-    mutex_.Lock();
   }
-
-  bg_purge_scheduled_--;
-
-  bg_cv_.SignalAll();
-  // IMPORTANT:there should be no code after calling SignalAll. This call may
-  // signal the DB destructor that it's OK to proceed with destruction. In
-  // that case, all DB variables will be dealloacated and referencing them
-  // will cause trouble.
-  mutex_.Unlock();
+  // completed signals while the lock is held. There must be no DB access after
+  // locked releases it: Close can then retire this DB.
 }
 
 void DBImpl::CleanupSessionTmpDir() {

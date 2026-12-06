@@ -4102,7 +4102,7 @@ class DBImpl : public DB
   // stores the number of flushes are currently running
   int num_running_flushes_ = 0;
 
-  // number of background obsolete file purge jobs, submitted to the HIGH pool
+  // Outstanding purge work and inline caller pins, all drained by Close.
   int bg_purge_scheduled_ = 0;
 
   // number of pressure callbacks currently in progress (for destructor safety)
