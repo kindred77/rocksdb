@@ -34,6 +34,39 @@ struct FlushInitiator::RegistrationState {
   RegistrationState(FlushInitiator* owner_arg, bool atomic_flush_arg)
       : initiator(owner_arg), atomic_flush(atomic_flush_arg) {}
 
+  ~RegistrationState() { ClearBackgroundRetry(); }
+
+  bool RequestBackgroundRetry(
+      const std::shared_ptr<std::atomic<size_t>>& counter) {
+    std::lock_guard<std::mutex> lock(callbacks_mu);
+    if (initiator == nullptr ||
+        (retry_counter != nullptr && retry_counter != counter)) {
+      return false;
+    }
+    retry_counter = counter;
+    if (!background_retry_pending.exchange(true, std::memory_order_acq_rel)) {
+      retry_counter->fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
+  }
+
+  void ClearBackgroundRetry() {
+    std::lock_guard<std::mutex> lock(callbacks_mu);
+    if (background_retry_pending.exchange(false, std::memory_order_acq_rel)) {
+      assert(retry_counter != nullptr);
+      retry_counter->fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
+
+  void ClearBackgroundRetry(
+      const std::shared_ptr<std::atomic<size_t>>& counter) {
+    std::lock_guard<std::mutex> lock(callbacks_mu);
+    if (retry_counter == counter &&
+        background_retry_pending.exchange(false, std::memory_order_acq_rel)) {
+      retry_counter->fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
+
   size_t GetFlushableMemUsage() const {
     if (!flushable.load(std::memory_order_relaxed)) {
       return 0;
@@ -120,6 +153,8 @@ struct FlushInitiator::RegistrationState {
   bool flush_handoff_pending = false;
   bool has_coordinator_fence = false;
   std::atomic<bool> flush_job_outstanding{false};
+  std::shared_ptr<std::atomic<size_t>> retry_counter;
+  std::atomic<bool> background_retry_pending{false};
 };
 
 struct WriteBufferManager::FlushInitiatorRegistry {
@@ -142,12 +177,14 @@ struct WriteBufferManager::FlushInitiatorRegistry {
       std::lock_guard<std::mutex> lock(mu);
       assert(state->registry_index.load(std::memory_order_relaxed) ==
              FlushInitiator::kInvalidRegistryIndex);
-      state->registry_index.store(active.size(), std::memory_order_release);
       active.push_back(state);
+      state->registry_index.store(active.size() - 1, std::memory_order_release);
+      has_registered = true;
       ++registry_generation;
     }
     if (owner->flush_policy() ==
-        WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+            WriteBufferFlushPolicy::kFlushLargestAcrossDBs ||
+        owner->BackgroundWorkRetryEnabled()) {
       StartSorter();
     }
     RequestRefresh();
@@ -178,6 +215,8 @@ struct WriteBufferManager::FlushInitiatorRegistry {
     }
 
     state->Detach();
+    // An already pinned callback can re-arm until Detach has drained it.
+    state->ClearBackgroundRetry();
     StopSorterIfEmpty();
   }
 
@@ -202,6 +241,36 @@ struct WriteBufferManager::FlushInitiatorRegistry {
     ++refresh_requested_generation;
     refresh_requested = true;
     cv.Signal();
+  }
+
+  size_t PendingBackgroundRetries() const {
+    return retry_pending_count == nullptr
+               ? 0
+               : retry_pending_count->load(std::memory_order_acquire);
+  }
+
+  void RetryBackgroundWork() {
+    if (PendingBackgroundRetries() == 0) {
+      return;
+    }
+    // Reuse the existing scratch storage and lifetime pins; neither the
+    // memtable ranking nor its candidate cycle filters generic debt.
+    std::lock_guard<std::mutex> refresh_lock(refresh_mu);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      refresh_snapshot.assign(active.begin(), active.end());
+    }
+    for (const auto& state : refresh_snapshot) {
+      if (!state->background_retry_pending.load(std::memory_order_acquire)) {
+        continue;
+      }
+      FlushInitiator* const initiator = state->Pin();
+      if (initiator != nullptr) {
+        initiator->TryScheduleBackgroundWork();
+        state->Unpin();
+      }
+    }
+    refresh_snapshot.clear();
   }
 
   void TEST_WaitForRequestedRefresh() {
@@ -395,8 +464,9 @@ struct WriteBufferManager::FlushInitiatorRegistry {
     bool should_start = false;
     {
       std::lock_guard<std::mutex> lock(mu);
-      should_start = owner->flush_policy() ==
-                         WriteBufferFlushPolicy::kFlushLargestAcrossDBs &&
+      should_start = (owner->flush_policy() ==
+                          WriteBufferFlushPolicy::kFlushLargestAcrossDBs ||
+                      owner->BackgroundWorkRetryEnabled()) &&
                      !active.empty() && sorter == nullptr;
     }
     if (!should_start) {
@@ -410,8 +480,11 @@ struct WriteBufferManager::FlushInitiatorRegistry {
     }
     if (flush_handoff_executor == nullptr) {
       flush_handoff_executor = std::make_unique<ThreadPoolImpl>();
-      flush_handoff_executor->SetBackgroundThreads(
-          static_cast<int>(WriteBufferManager::kMaxOutstandingFlushHandoffs));
+      if (owner->flush_policy() ==
+          WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
+        flush_handoff_executor->SetBackgroundThreads(
+            static_cast<int>(WriteBufferManager::kMaxOutstandingFlushHandoffs));
+      }
     }
     sorter = std::make_unique<port::Thread>([this] { Run(); });
   }
@@ -494,6 +567,7 @@ struct WriteBufferManager::FlushInitiatorRegistry {
     constexpr std::chrono::milliseconds kIdleRefreshInterval{1000};
     bool refresh_needed = true;
     for (;;) {
+      RetryBackgroundWork();
       if (owner->flush_policy() !=
           WriteBufferFlushPolicy::kFlushLargestAcrossDBs) {
         if (executor_callbacks_in_progress.load(std::memory_order_acquire) ==
@@ -512,7 +586,13 @@ struct WriteBufferManager::FlushInitiatorRegistry {
                !(executor_callbacks_in_progress.load(
                      std::memory_order_acquire) == 0 &&
                  flush_handoff_executor->GetBackgroundThreads() > 0)) {
-          cv.Wait();
+          if (PendingBackgroundRetries() != 0) {
+            cv.TimedWait(SystemClock::Default()->NowMicros() +
+                         kPressureRefreshInterval.count() * 1000);
+            break;
+          } else {
+            cv.Wait();
+          }
         }
         if (stopping) {
           return;
@@ -614,8 +694,12 @@ struct WriteBufferManager::FlushInitiatorRegistry {
         }
       } else {
         TEST_SYNC_POINT("WriteBufferManager::Run:BeforeIdleWait");
-        const uint64_t deadline = SystemClock::Default()->NowMicros() +
-                                  kIdleRefreshInterval.count() * 1000;
+        const uint64_t deadline =
+            SystemClock::Default()->NowMicros() +
+            (PendingBackgroundRetries() != 0 ? kPressureRefreshInterval
+                                             : kIdleRefreshInterval)
+                    .count() *
+                1000;
         while (!stopping && !refresh_requested && !cv.TimedWait(deadline)) {
         }
       }
@@ -650,7 +734,9 @@ struct WriteBufferManager::FlushInitiatorRegistry {
   std::vector<std::shared_ptr<FlushInitiator::RegistrationState>> active;
   std::vector<std::shared_ptr<FlushInitiator::RegistrationState>> ranked;
   std::shared_ptr<FlushInitiator::RegistrationState> largest;
+  std::shared_ptr<std::atomic<size_t>> retry_pending_count;
   uint64_t registry_generation = 0;
+  bool has_registered = false;
   uint64_t ranked_generation = 0;
   uint64_t ranked_request_generation = 0;
   static constexpr size_t kInactiveCandidateIndex =
@@ -880,6 +966,7 @@ FlushInitiator::FlushInitiator(bool atomic_flush)
 FlushInitiator::~FlushInitiator() {
   assert(!IsRegistered());
   registration_state_->Detach();
+  registration_state_->ClearBackgroundRetry();
 }
 
 void FlushInitiator::ReserveMem(size_t mem, size_t memtable_mem) {
@@ -1063,6 +1150,47 @@ void WriteBufferManager::NotifyFlushInitiatorChanged() {
   if (ShouldTrackFlushInitiator()) {
     flush_initiator_registry_->RequestRefresh();
   }
+}
+
+Status WriteBufferManager::EnableBackgroundWorkRetry() {
+  std::lock_guard<std::mutex> policy_lock(flush_policy_mu_);
+  std::lock_guard<std::mutex> registry_lock(flush_initiator_registry_->mu);
+  if (BackgroundWorkRetryEnabled()) {
+    return Status::OK();
+  }
+  if (flush_initiator_registry_->has_registered) {
+    return Status::InvalidArgument(
+        "Enable background retry before opening DBs");
+  }
+  flush_initiator_registry_->retry_pending_count =
+      std::make_shared<std::atomic<size_t>>(0);
+  background_work_retry_enabled_.store(true, std::memory_order_release);
+  return Status::OK();
+}
+
+bool WriteBufferManager::RequestBackgroundWorkRetry(FlushInitiator* initiator) {
+  assert(initiator != nullptr);
+  if (!BackgroundWorkRetryEnabled() ||
+      !initiator->registration_state_->RequestBackgroundRetry(
+          flush_initiator_registry_->retry_pending_count)) {
+    return false;
+  }
+  flush_initiator_registry_->RequestRefresh();
+  return true;
+}
+
+void WriteBufferManager::ClearBackgroundWorkRetry(FlushInitiator* initiator) {
+  assert(initiator != nullptr);
+  if (BackgroundWorkRetryEnabled()) {
+    initiator->registration_state_->ClearBackgroundRetry(
+        flush_initiator_registry_->retry_pending_count);
+  }
+}
+
+size_t WriteBufferManager::TEST_GetPendingBackgroundWorkRetries() const {
+  return BackgroundWorkRetryEnabled()
+             ? flush_initiator_registry_->PendingBackgroundRetries()
+             : 0;
 }
 
 void WriteBufferManager::FenceFlushInitiator(FlushInitiator* initiator) {

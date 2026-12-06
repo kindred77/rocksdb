@@ -207,6 +207,20 @@ class WriteBufferManager final {
   void DeregisterFlushInitiator(FlushInitiator* initiator);
   void NotifyFlushInitiatorChanged();
 
+  // Opt in before registering DBs. Reuses the shared coordinator independently
+  // of the memtable flush policy. Enabling is one-way for this manager.
+  Status EnableBackgroundWorkRetry();
+  bool BackgroundWorkRetryEnabled() const {
+    return background_work_retry_enabled_.load(std::memory_order_acquire);
+  }
+
+  // Internal, non-allocating after enable. May precede successful DB open and
+  // registration. False means disabled, detached, or owned by another manager.
+  bool RequestBackgroundWorkRetry(FlushInitiator* initiator);
+  // Call under the owning DB mutex before retrying; another denial re-arms it.
+  void ClearBackgroundWorkRetry(FlushInitiator* initiator);
+  size_t TEST_GetPendingBackgroundWorkRetries() const;
+
   // Prevents coordinator requests visible at entry from selecting this DB
   // after its caller completes a local quiescence check.
   void FenceFlushInitiator(FlushInitiator* initiator);
@@ -273,6 +287,7 @@ class WriteBufferManager final {
 
   struct FlushInitiatorRegistry;
   std::unique_ptr<FlushInitiatorRegistry> flush_initiator_registry_;
+  std::atomic<bool> background_work_retry_enabled_{false};
 
   enum class FlushHandoffState : uint8_t {
     kIdle,

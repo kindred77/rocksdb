@@ -77,6 +77,11 @@ class FlushInitiator {
   // Tries to rebuild counters without waiting for the owning DB's mutex.
   virtual bool TryRefreshMemoryAccounting() { return false; }
 
+  // Runs on the shared coordinator, outside registry locks. Must not wait for
+  // the DB mutex or throw. Once locked, clear pending before the original
+  // scheduling attempt so a repeated denial can re-arm it without losing work.
+  virtual void TryScheduleBackgroundWork() noexcept {}
+
  private:
   friend class WriteBufferManager;
 
