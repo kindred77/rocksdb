@@ -40,12 +40,18 @@
 #include "port/port.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/table.h"
+#include "table/block_based/block_based_table_factory.h"
 #include "table/merging_iterator.h"
 #include "util/autovector.h"
 #include "util/cast_util.h"
 #include "util/compression.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+// One-line rollback to independent per-CF FileMetadata reservations.
+constexpr bool kShareFileMetadataCacheReservations = true;
+}  // namespace
 
 ColumnFamilyHandleImpl::ColumnFamilyHandleImpl(
     ColumnFamilyData* column_family_data, DBImpl* db, InstrumentedMutex* mutex)
@@ -740,14 +746,10 @@ ColumnFamilyData::ColumnFamilyData(
         options_overrides.at(CacheEntryRole::kFileMetadata).charged;
     if (bbto->block_cache &&
         file_metadata_charged == CacheEntryRoleOptions::Decision::kEnabled) {
-      // TODO(hx235): Add a `ConcurrentCacheReservationManager` at DB scope
-      // responsible for reservation of `ObsoleteFileInfo` so that we can keep
-      // this `file_metadata_cache_res_mgr_` nonconcurrent
       file_metadata_cache_res_mgr_ =
-          std::make_shared<ConcurrentCacheReservationManager>(
-              std::make_shared<
-                  CacheReservationManagerImpl<CacheEntryRole::kFileMetadata>>(
-                  bbto->block_cache));
+          cf_options.table_factory->CheckedCast<BlockBasedTableFactory>()
+              ->GetCacheReservationManager<CacheEntryRole::kFileMetadata>(
+                  kShareFileMetadataCacheReservations);
     }
   }
 }

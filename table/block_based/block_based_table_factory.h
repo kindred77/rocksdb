@@ -11,8 +11,10 @@
 #include <stdint.h>
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "cache/cache_reservation_manager.h"
 #include "port/port.h"
@@ -88,6 +90,48 @@ class BlockBasedTableFactory : public TableFactory {
     return &shared_state_->tail_prefetch_stats;
   }
 
+  // Share reservations only within this clone family and cache instance.
+  // Configuration precedes use; concurrent consumers of prepared factories
+  // may acquire managers safely. Disabled roles do not create bookkeeping.
+  // With share=false, return an independent manager for the same enabled role.
+  template <CacheEntryRole R>
+  std::shared_ptr<CacheReservationManager> GetCacheReservationManager(
+      bool share) const {
+    if (!table_options_.block_cache ||
+        table_options_.cache_usage_options.options_overrides.at(R).charged !=
+            CacheEntryRoleOptions::Decision::kEnabled) {
+      return nullptr;
+    }
+    if (!share) {
+      return std::make_shared<ConcurrentCacheReservationManager>(
+          std::make_shared<CacheReservationManagerImpl<R>>(
+              table_options_.block_cache));
+    }
+    std::lock_guard<std::mutex> lock(shared_state_->reservation_mutex);
+    std::vector<ReservationEntry>::iterator it =
+        shared_state_->reservations.begin();
+    while (it != shared_state_->reservations.end()) {
+      std::shared_ptr<CacheReservationManager> manager = it->manager.lock();
+      if (!manager) {
+        it = shared_state_->reservations.erase(it);
+      } else {
+        // A live manager keeps its cache alive, so cache pointer reuse cannot
+        // alias a live entry. Expired entries are pruned before creation.
+        if (it->role == R && it->cache == table_options_.block_cache.get()) {
+          return manager;
+        }
+        ++it;
+      }
+    }
+    std::shared_ptr<CacheReservationManager> manager =
+        std::make_shared<ConcurrentCacheReservationManager>(
+            std::make_shared<CacheReservationManagerImpl<R>>(
+                table_options_.block_cache));
+    shared_state_->reservations.push_back(
+        ReservationEntry{R, table_options_.block_cache.get(), manager});
+    return manager;
+  }
+
  protected:
   Status ConfigureOptions(
       const ConfigOptions& config_options,
@@ -106,9 +150,18 @@ class BlockBasedTableFactory : public TableFactory {
   BlockBasedTableOptions table_options_;
   bool index_mode_explicit_;
   bool skip_standard_index_ = false;
+  // Resolved during preparation, not during each SST open. Clones have their
+  // own binding so reconfiguring one cache cannot redirect its siblings.
+  std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr_;
+  struct ReservationEntry {
+    CacheEntryRole role;
+    const Cache* cache;
+    std::weak_ptr<CacheReservationManager> manager;
+  };
   // Share some state among cloned instances
   struct SharedState {
-    std::shared_ptr<CacheReservationManager> table_reader_cache_res_mgr;
+    std::mutex reservation_mutex;
+    std::vector<ReservationEntry> reservations;
     TailPrefetchStats tail_prefetch_stats;
   };
   std::shared_ptr<SharedState> shared_state_;

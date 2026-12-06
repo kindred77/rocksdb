@@ -602,18 +602,8 @@ BlockBasedTableFactory::BlockBasedTableFactory(
   RegisterOptions("IndexModeEncoding", &index_mode_explicit_,
                   &index_mode_encoding_type_info);
 
-  const auto table_reader_charged =
-      table_options_.cache_usage_options.options_overrides
-          .at(CacheEntryRole::kBlockBasedTableReader)
-          .charged;
-  if (table_options_.block_cache &&
-      table_reader_charged == CacheEntryRoleOptions::Decision::kEnabled) {
-    shared_state_->table_reader_cache_res_mgr =
-        std::make_shared<ConcurrentCacheReservationManager>(
-            std::make_shared<CacheReservationManagerImpl<
-                CacheEntryRole::kBlockBasedTableReader>>(
-                table_options_.block_cache));
-  }
+  table_reader_cache_res_mgr_ =
+      GetCacheReservationManager<CacheEntryRole::kBlockBasedTableReader>(true);
 }
 
 void BlockBasedTableFactory::InitializeOptions() {
@@ -683,7 +673,13 @@ void BlockBasedTableFactory::InitializeOptions() {
 
 Status BlockBasedTableFactory::PrepareOptions(const ConfigOptions& opts) {
   InitializeOptions();
-  return TableFactory::PrepareOptions(opts);
+  Status s = TableFactory::PrepareOptions(opts);
+  if (s.ok()) {
+    table_reader_cache_res_mgr_ =
+        GetCacheReservationManager<CacheEntryRole::kBlockBasedTableReader>(
+            true);
+  }
+  return s;
 }
 
 namespace {
@@ -766,7 +762,7 @@ Status BlockBasedTableFactory::NewTableReader(
       table_options_, table_reader_options.internal_comparator, std::move(file),
       file_size, table_reader_options.block_protection_bytes_per_key,
       table_reader, table_reader_options.tail_size,
-      shared_state_->table_reader_cache_res_mgr,
+      table_reader_cache_res_mgr_,
       table_reader_options.prefix_extractor,
       table_reader_options.compression_manager,
       prefetch_index_and_filter_in_cache, table_reader_options.skip_filters,
