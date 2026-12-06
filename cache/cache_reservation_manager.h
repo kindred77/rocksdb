@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -70,6 +71,7 @@ class CacheReservationManagerImpl
     ~CacheReservationHandle() override;
 
    private:
+    friend class CacheReservationManagerImpl<R>;
     std::size_t incremental_memory_used_;
     std::shared_ptr<CacheReservationManagerImpl> cache_res_mgr_;
   };
@@ -174,6 +176,9 @@ class CacheReservationManagerImpl
   // @return It returns Status::OK() if all dummy
   //         entry insertions succeed.
   //         Otherwise, it returns the first non-ok status;
+  //         a C++ exception leaves existing accounting and the output handle
+  //         unchanged. The non-OK Status contract above still returns a handle
+  //         for the requested usage, including partially reserved cache space.
   //
   // REQUIRES: handle != nullptr
   Status MakeCacheReservation(
@@ -231,7 +236,7 @@ class ConcurrentCacheReservationManager
         std::shared_ptr<ConcurrentCacheReservationManager> cache_res_mgr,
         std::unique_ptr<CacheReservationManager::CacheReservationHandle>
             cache_res_handle) {
-      assert(cache_res_mgr && cache_res_handle);
+      assert(cache_res_mgr);
       cache_res_mgr_ = cache_res_mgr;
       cache_res_handle_ = std::move(cache_res_handle);
     }
@@ -247,6 +252,7 @@ class ConcurrentCacheReservationManager
     }
 
    private:
+    friend class ConcurrentCacheReservationManager;
     std::shared_ptr<ConcurrentCacheReservationManager> cache_res_mgr_;
     std::unique_ptr<CacheReservationManager::CacheReservationHandle>
         cache_res_handle_;
@@ -283,6 +289,10 @@ class ConcurrentCacheReservationManager
               ? (total_mem_used - memory_used_delta)
               : 0);
     } else {
+      if (memory_used_delta >
+          std::numeric_limits<std::size_t>::max() - total_mem_used) {
+        return Status::InvalidArgument("cache reservation usage overflow");
+      }
       s = cache_res_mgr_->UpdateCacheReservation(total_mem_used +
                                                  memory_used_delta);
     }
@@ -293,19 +303,27 @@ class ConcurrentCacheReservationManager
       std::size_t incremental_memory_used,
       std::unique_ptr<CacheReservationManager::CacheReservationHandle>* handle)
       override {
-    std::unique_ptr<CacheReservationManager::CacheReservationHandle>
-        wrapped_handle;
+    // Prepare the outer owner before accounting can change. Its inner handle
+    // stays empty until the core successfully returns under the same mutex.
+    std::unique_ptr<CacheReservationHandle> pending(new CacheReservationHandle(
+        std::enable_shared_from_this<
+            ConcurrentCacheReservationManager>::shared_from_this(),
+        nullptr));
     Status s;
     {
       std::lock_guard<std::mutex> lock(cache_res_mgr_mu_);
       s = cache_res_mgr_->MakeCacheReservation(incremental_memory_used,
-                                               &wrapped_handle);
+                                               &pending->cache_res_handle_);
+      if (!pending->cache_res_handle_) {
+        // Rejected arithmetic does not acquire usage or replace the caller's
+        // previous owner. Retire the empty outer wrapper after unlocking.
+        assert(!s.ok());
+        return s;
+      }
     }
-    (*handle).reset(
-        new ConcurrentCacheReservationManager::CacheReservationHandle(
-            std::enable_shared_from_this<
-                ConcurrentCacheReservationManager>::shared_from_this(),
-            std::move(wrapped_handle)));
+    // Replacing an existing outer handle can lock this mutex again, so retire
+    // it only after leaving the core's critical section.
+    *handle = std::move(pending);
     return s;
   }
   inline std::size_t GetTotalReservedCacheSize() override {

@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 #include "rocksdb/cache.h"
@@ -33,8 +34,11 @@ CacheReservationManagerImpl<R>::CacheReservationHandle::CacheReservationHandle(
 template <CacheEntryRole R>
 CacheReservationManagerImpl<
     R>::CacheReservationHandle::~CacheReservationHandle() {
-  Status s = cache_res_mgr_->ReleaseCacheReservation(incremental_memory_used_);
-  s.PermitUncheckedError();
+  if (incremental_memory_used_ != 0) {
+    Status s =
+        cache_res_mgr_->ReleaseCacheReservation(incremental_memory_used_);
+    s.PermitUncheckedError();
+  }
 }
 
 template <CacheEntryRole R>
@@ -57,14 +61,21 @@ CacheReservationManagerImpl<R>::~CacheReservationManagerImpl() {
 template <CacheEntryRole R>
 Status CacheReservationManagerImpl<R>::UpdateCacheReservation(
     std::size_t new_mem_used) {
+  const std::size_t previous_memory_used = memory_used_;
   memory_used_ = new_mem_used;
   std::size_t cur_cache_allocated_size =
       cache_allocated_size_.load(std::memory_order_relaxed);
   if (new_mem_used == cur_cache_allocated_size) {
     return Status::OK();
   } else if (new_mem_used > cur_cache_allocated_size) {
-    Status s = IncreaseCacheReservation(new_mem_used);
-    return s;
+    try {
+      return IncreaseCacheReservation(new_mem_used);
+    } catch (...) {
+      // Increase restores every newly acquired pin on exception. Restore the
+      // matching logical usage as well, while preserving non-OK Status usage.
+      memory_used_ = previous_memory_used;
+      throw;
+    }
   } else {
     // In delayed decrease mode, we don't decrease cache reservation
     // untill the memory usage is less than 3/4 of what we reserve
@@ -89,12 +100,20 @@ Status CacheReservationManagerImpl<R>::MakeCacheReservation(
     std::size_t incremental_memory_used,
     std::unique_ptr<CacheReservationManager::CacheReservationHandle>* handle) {
   assert(handle);
+  const std::size_t previous_memory_used = GetTotalMemoryUsed();
+  if (incremental_memory_used >
+      std::numeric_limits<std::size_t>::max() - previous_memory_used) {
+    return Status::InvalidArgument("cache reservation usage overflow");
+  }
+  // Allocate the return owner before charging. An unarmed owner is a no-op
+  // during unwinding, so no successful charge can lack a return carrier.
+  std::unique_ptr<CacheReservationHandle> pending(new CacheReservationHandle(
+      0, std::enable_shared_from_this<
+             CacheReservationManagerImpl<R>>::shared_from_this()));
   Status s =
-      UpdateCacheReservation(GetTotalMemoryUsed() + incremental_memory_used);
-  (*handle).reset(new CacheReservationManagerImpl::CacheReservationHandle(
-      incremental_memory_used,
-      std::enable_shared_from_this<
-          CacheReservationManagerImpl<R>>::shared_from_this()));
+      UpdateCacheReservation(previous_memory_used + incremental_memory_used);
+  pending->incremental_memory_used_ = incremental_memory_used;
+  *handle = std::move(pending);
   return s;
 }
 
@@ -112,16 +131,44 @@ template <CacheEntryRole R>
 Status CacheReservationManagerImpl<R>::IncreaseCacheReservation(
     std::size_t new_mem_used) {
   Status return_status = Status::OK();
-  while (new_mem_used > cache_allocated_size_.load(std::memory_order_relaxed)) {
-    Cache::Handle* handle = nullptr;
-    return_status = cache_.Insert(GetNextCacheKey(), kSizeDummyEntry, &handle);
-
-    if (return_status != Status::OK()) {
-      return return_status;
+  const std::size_t original_count = dummy_handles_.size();
+  const std::size_t original_allocated =
+      cache_allocated_size_.load(std::memory_order_relaxed);
+  try {
+    while (new_mem_used >
+           cache_allocated_size_.load(std::memory_order_relaxed)) {
+      // Keep vector growth geometric, but do it before obtaining the pin.
+      // Reserving all requested slots upfront would allocate for an arbitrarily
+      // large request even when the cache will reject its first few entries.
+      if (dummy_handles_.size() == dummy_handles_.capacity()) {
+        const std::size_t capacity = dummy_handles_.capacity();
+        const std::size_t maximum = dummy_handles_.max_size();
+        const std::size_t next =
+            capacity == 0 ? 1
+                          : (capacity > maximum / 2 ? maximum : capacity * 2);
+        if (next == capacity) {
+          return Status::InvalidArgument("cache reservation handle capacity");
+        }
+        dummy_handles_.reserve(next);
+      }
+      Cache::Handle* handle = nullptr;
+      return_status =
+          cache_.Insert(GetNextCacheKey(), kSizeDummyEntry, &handle);
+      if (!return_status.ok()) {
+        return return_status;
+      }
+      dummy_handles_.push_back(handle);  // Capacity is already available.
+      cache_allocated_size_ += kSizeDummyEntry;
     }
-
-    dummy_handles_.push_back(handle);
-    cache_allocated_size_ += kSizeDummyEntry;
+  } catch (...) {
+    // Remove only this growth attempt's pins, including a partial multi-entry
+    // increase. Older reservations and delayed-decrease slack stay intact.
+    while (dummy_handles_.size() > original_count) {
+      cache_.ReleaseAndEraseIfLastRef(dummy_handles_.back());
+      dummy_handles_.pop_back();
+    }
+    cache_allocated_size_.store(original_allocated, std::memory_order_relaxed);
+    throw;
   }
   return return_status;
 }
@@ -132,11 +179,12 @@ Status CacheReservationManagerImpl<R>::DecreaseCacheReservation(
   Status return_status = Status::OK();
 
   // Decrease to the smallest multiple of kSizeDummyEntry that is greater than
-  // or equal to new_mem_used We do addition instead of new_mem_used <=
-  // cache_allocated_size_.load(std::memory_order_relaxed) - kSizeDummyEntry to
-  // avoid underflow of size_t when cache_allocated_size_ = 0
-  while (new_mem_used + kSizeDummyEntry <=
-         cache_allocated_size_.load(std::memory_order_relaxed)) {
+  // or equal to new_mem_used. Guard the subtraction first to avoid unsigned
+  // underflow, without adding a chunk to a potentially very large usage.
+  while (cache_allocated_size_.load(std::memory_order_relaxed) >=
+             kSizeDummyEntry &&
+         new_mem_used <= cache_allocated_size_.load(std::memory_order_relaxed) -
+                             kSizeDummyEntry) {
     assert(!dummy_handles_.empty());
     auto* handle = dummy_handles_.back();
     cache_.ReleaseAndEraseIfLastRef(handle);
