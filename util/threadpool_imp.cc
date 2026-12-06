@@ -25,15 +25,19 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "monitoring/thread_status_util.h"
 #include "port/port.h"
+#include "rocksdb/memory_allocator.h"
 #include "test_util/sync_point.h"
 #include "util/string_util.h"
 
@@ -44,6 +48,70 @@ namespace {
 inline constexpr bool kCompactCancellationStorage = true;
 // False restores one allocation per job, retaining safe cancellation ownership.
 inline constexpr bool kBatchJobNodeStorage = true;
+
+void* AllocateQueueMemory(MemoryAllocator* allocator, size_t bytes) {
+  if (!allocator) {
+    return ::operator new(bytes);
+  }
+  void* result = allocator->Allocate(bytes);
+  if (!result) {
+    throw std::bad_alloc();
+  }
+  return result;
+}
+
+void FreeQueueMemory(MemoryAllocator* allocator, void* memory) {
+  if (allocator) {
+    allocator->Deallocate(memory);
+  } else {
+    ::operator delete(memory);
+  }
+}
+
+template <typename T, typename... Args>
+T* NewQueueObject(MemoryAllocator* allocator, Args&&... args) {
+  void* memory = AllocateQueueMemory(allocator, sizeof(T));
+  try {
+    return new (memory) T(std::forward<Args>(args)...);
+  } catch (...) {
+    FreeQueueMemory(allocator, memory);
+    throw;
+  }
+}
+
+template <typename T>
+void DeleteQueueObject(MemoryAllocator* allocator, T* object) {
+  object->~T();
+  FreeQueueMemory(allocator, object);
+}
+
+// The storage owner outlives the deque and all of its rebound map allocations.
+// Keeping only a borrowed pointer avoids a shared_ptr in every deque iterator.
+template <typename T>
+struct QueueAllocator {
+  using value_type = T;
+  MemoryAllocator* owner = nullptr;
+  QueueAllocator() = default;
+  explicit QueueAllocator(MemoryAllocator* allocator) : owner(allocator) {}
+  template <typename U>
+  QueueAllocator(const QueueAllocator<U>& other) : owner(other.owner) {}
+  T* allocate(size_t count) {
+    if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+      throw std::bad_array_new_length();
+    }
+    // Conversion from the allocator's untyped, suitably aligned storage.
+    return static_cast<T*>(AllocateQueueMemory(owner, count * sizeof(T)));
+  }
+  void deallocate(T* memory, size_t) { FreeQueueMemory(owner, memory); }
+  template <typename U>
+  bool operator==(const QueueAllocator<U>& other) const {
+    return owner == other.owner;
+  }
+  template <typename U>
+  bool operator!=(const QueueAllocator<U>& other) const {
+    return !(*this == other);
+  }
+};
 }  // namespace
 
 void ThreadPoolImpl::PthreadCall(const char* label, int result) {
@@ -54,7 +122,7 @@ void ThreadPoolImpl::PthreadCall(const char* label, int result) {
 }
 
 struct ThreadPoolImpl::Impl {
-  Impl();
+  explicit Impl(const std::shared_ptr<MemoryAllocator>& allocator);
   // No copying allowed
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
@@ -210,6 +278,18 @@ struct ThreadPoolImpl::Impl {
     std::function<void()> function;
     Cancellation cancellation;
   };
+  // The individual-node rollback has no block to retain its allocator.
+  struct IndividualItem : BGItem {
+    explicit IndividualItem(const std::shared_ptr<MemoryAllocator>& owner)
+        : allocator(owner) {}
+    std::shared_ptr<MemoryAllocator> allocator;
+  };
+  static void DeleteIndividual(BGItem* item) {
+    // Only IndividualItem has block == nullptr; BGItem is non-polymorphic.
+    IndividualItem* individual = static_cast<IndividualItem*>(item);
+    std::shared_ptr<MemoryAllocator> owner = individual->allocator;
+    DeleteQueueObject(owner.get(), individual);
+  }
 
   // Stable addresses allow a cancellation batch to own slots independently of
   // the ready index. Only completely empty blocks enter the retention budget;
@@ -234,6 +314,9 @@ struct ThreadPoolImpl::Impl {
     std::array<BGItem, kJobsPerBlock> items;
   };
   struct JobStorage {
+    explicit JobStorage(const std::shared_ptr<MemoryAllocator>& owner)
+        : allocator(owner) {}
+    std::shared_ptr<MemoryAllocator> allocator;
     // This is the original pool mutex, not an additional per-job lock. A
     // detached slot keeps the storage (and mutex) alive after Impl retires.
     std::mutex mutex;
@@ -276,7 +359,7 @@ struct ThreadPoolImpl::Impl {
         block->all_next->all_prev = block->all_prev;
       }
       empty_bytes -= sizeof(JobBlock);
-      delete block;
+      DeleteQueueObject(allocator.get(), block);
     }
     void ClearEmptyLocked() {
       JobBlock* block = blocks;
@@ -290,10 +373,10 @@ struct ThreadPoolImpl::Impl {
     }
     JobPtr AcquireLocked() {
       if (!kBatchJobNodeStorage) {
-        return JobPtr(new BGItem());
+        return JobPtr(NewQueueObject<IndividualItem>(allocator.get(), allocator));
       }
       if (!available) {
-        JobBlock* block = new JobBlock(this);
+        JobBlock* block = NewQueueObject<JobBlock>(allocator.get(), this);
         block->all_next = blocks;
         if (blocks) {
           blocks->all_prev = block;
@@ -319,7 +402,7 @@ struct ThreadPoolImpl::Impl {
     bool RecycleEmptyLocked(BGItem* item) {
       assert(!item->function && !item->next);
       if (!item->block) {
-        delete item;
+        DeleteIndividual(item);
         return false;
       }
       item->tag = nullptr;
@@ -350,7 +433,8 @@ struct ThreadPoolImpl::Impl {
         last = storage->blocks == nullptr;
       }
       if (last) {
-        delete storage;
+        std::shared_ptr<MemoryAllocator> owner = storage->allocator;
+        DeleteQueueObject(owner.get(), storage);
       }
     }
   };
@@ -396,7 +480,7 @@ struct ThreadPoolImpl::Impl {
   };
   // Declared before queue_: queued owners retire before the Impl storage owner.
   std::unique_ptr<JobStorage, StorageDeleter> storage_;
-  using BGQueue = std::deque<JobPtr>;
+  using BGQueue = std::deque<JobPtr, QueueAllocator<JobPtr>>;
   BGQueue queue_;
 
   std::mutex& mu_;
@@ -410,7 +494,7 @@ void ThreadPoolImpl::Impl::JobDeleter::operator()(BGItem* item) const {
   // storage alive until capture retirement finishes outside the storage mutex.
   item->function = {};
   if (!item->block) {
-    delete item;
+    DeleteIndividual(item);
     return;
   }
   JobStorage* storage = item->block->storage;
@@ -420,11 +504,13 @@ void ThreadPoolImpl::Impl::JobDeleter::operator()(BGItem* item) const {
     last = storage->RecycleEmptyLocked(item);
   }
   if (last) {
-    delete storage;
+    std::shared_ptr<MemoryAllocator> owner = storage->allocator;
+    DeleteQueueObject(owner.get(), storage);
   }
 }
 
-inline ThreadPoolImpl::Impl::Impl()
+inline ThreadPoolImpl::Impl::Impl(
+    const std::shared_ptr<MemoryAllocator>& allocator)
     : low_io_priority_(false),
       cpu_priority_(CpuPriority::kNormal),
       priority_(Env::LOW),
@@ -435,8 +521,8 @@ inline ThreadPoolImpl::Impl::Impl()
       num_waiting_threads_(0),
       exit_all_threads_(false),
       wait_for_jobs_to_complete_(false),
-      storage_(new JobStorage()),
-      queue_(),
+      storage_(NewQueueObject<JobStorage>(allocator.get(), allocator)),
+      queue_(QueueAllocator<JobPtr>(allocator.get())),
       mu_(storage_->mutex),
       bgsignal_(),
       bgthreads_() {}
@@ -781,7 +867,11 @@ int ThreadPoolImpl::Impl::UnSchedule(void* arg) {
   return count;
 }
 
-ThreadPoolImpl::ThreadPoolImpl() : impl_(new Impl()) {}
+ThreadPoolImpl::ThreadPoolImpl()
+    : ThreadPoolImpl(std::shared_ptr<MemoryAllocator>()) {}
+
+ThreadPoolImpl::ThreadPoolImpl(const std::shared_ptr<MemoryAllocator>& allocator)
+    : impl_(new Impl(allocator)) {}
 
 ThreadPoolImpl::~ThreadPoolImpl() = default;
 

@@ -542,8 +542,14 @@ namespace {
 class FixedThreadPoolEnv final : public EnvWrapper {
  public:
   FixedThreadPoolEnv(const std::shared_ptr<Env>& target,
-                     const std::array<int, Env::TOTAL>& limits)
-      : EnvWrapper(target), limits_(limits) {
+                     const std::array<int, Env::TOTAL>& limits,
+                     const std::shared_ptr<MemoryAllocator>& allocator)
+      : EnvWrapper(target),
+        limits_(limits),
+        pools_{{ThreadPoolImpl(allocator), ThreadPoolImpl(allocator),
+                ThreadPoolImpl(allocator), ThreadPoolImpl(allocator),
+                ThreadPoolImpl(allocator)}} {
+    static_assert(Env::TOTAL == 5, "initialize every fixed Env pool allocator");
     // EnvWrapper's base constructs legacy adapters. Preserve the target's
     // actual interfaces so wrapping scheduling does not hide FS capabilities.
     file_system_ = target->GetFileSystem();
@@ -623,6 +629,14 @@ class FixedThreadPoolEnv final : public EnvWrapper {
 Status NewFixedThreadPoolEnv(const std::shared_ptr<Env>& target,
                              const std::array<int, Env::TOTAL>& limits,
                              std::unique_ptr<Env>* result) {
+  return NewFixedThreadPoolEnv(target, limits,
+                               std::shared_ptr<MemoryAllocator>(), result);
+}
+
+Status NewFixedThreadPoolEnv(const std::shared_ptr<Env>& target,
+                             const std::array<int, Env::TOTAL>& limits,
+                             const std::shared_ptr<MemoryAllocator>& allocator,
+                             std::unique_ptr<Env>* result) {
   if (!target || !result) {
     return Status::InvalidArgument("fixed Env requires target and output");
   }
@@ -633,7 +647,7 @@ Status NewFixedThreadPoolEnv(const std::shared_ptr<Env>& target,
   }
   // Prepare an owner before starting workers, including partial startup.
   std::unique_ptr<FixedThreadPoolEnv> pending(
-      new FixedThreadPoolEnv(target, limits));
+      new FixedThreadPoolEnv(target, limits, allocator));
   pending->StartPools();
   *result = std::move(pending);
   return Status::OK();

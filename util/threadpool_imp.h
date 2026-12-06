@@ -20,9 +20,15 @@
 
 namespace ROCKSDB_NAMESPACE {
 
+class MemoryAllocator;
+
 class ThreadPoolImpl : public ThreadPool {
  public:
   ThreadPoolImpl();
+  // Owns allocator through queue storage and any detached cancellation slots.
+  // Covers queue state, job blocks and deque allocations, not user captures or
+  // worker resources. A null allocator retains ordinary allocation.
+  explicit ThreadPoolImpl(const std::shared_ptr<MemoryAllocator>& allocator);
   ~ThreadPoolImpl() override;
 
   ThreadPoolImpl(ThreadPoolImpl&&) = delete;
