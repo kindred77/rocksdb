@@ -22,11 +22,6 @@
 #define ROCKSDB_FIELD_UNUSED
 #endif  // __clang__
 
-#ifndef STRINGIFY
-#define STRINGIFY(x) #x
-#define TOSTRING(x) STRINGIFY(x)
-#endif
-
 namespace ROCKSDB_NAMESPACE {
 
 enum TickersInternal : uint32_t {
@@ -100,7 +95,7 @@ class StatisticsImpl : public Statistics {
 
 #ifndef TEST_CACHE_LINE_SIZE
   static_assert(sizeof(StatisticsData) % CACHE_LINE_SIZE == 0,
-                "Expected " TOSTRING(CACHE_LINE_SIZE) "-byte aligned");
+                "StatisticsData must be cache-line aligned");
 #endif
 
   CoreLocalArray<StatisticsData> per_core_stats_;

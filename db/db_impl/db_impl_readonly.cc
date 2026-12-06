@@ -281,7 +281,9 @@ Status DB::OpenForReadOnly(const Options& options, const std::string& dbname,
 
   // Try to first open DB as fully compacted DB
   s = CompactedDBImpl::Open(options, dbname, dbptr);
-  if (s.ok()) {
+  // Only an ineligible shape/options contract selects the ordinary reader.
+  // Resource and I/O failures must not be hidden by another open attempt.
+  if (s.ok() || (!s.IsNotSupported() && !s.IsInvalidArgument())) {
     return s;
   }
 
@@ -353,6 +355,7 @@ Status DBImplReadOnly::OpenForReadOnlyWithoutCheck(
 
     if (db_options.open_files_async) {
       impl->ScheduleAsyncFileOpening();
+      s = impl->error_handler_.GetBGError();
     }
   }
   impl->mutex_.Unlock();

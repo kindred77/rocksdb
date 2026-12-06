@@ -1343,6 +1343,7 @@ Status DBImplSecondary::OpenAsSecondaryImpl(
     impl->PublishSecondaryReadView();
     if (defer_sst_file_opening) {
       impl->ScheduleAsyncFileOpening();
+      s = impl->error_handler_.GetBGError();
     } else {
       impl->MarkAsyncFileOpenNotNeeded();
     }

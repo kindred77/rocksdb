@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <memory>
+#include <new>
 
 #include "db/blob/blob_file_partition_manager.h"
 #include "db/builder.h"
@@ -2594,17 +2595,28 @@ void DBImpl::MaybeScheduleAsyncWALPrecreate(size_t preallocate_block_size) {
     return;
   }
 
-  async_wal_precreate_wal_.Reset();
-  async_wal_precreate_wal_.log_number = versions_->NewFileNumber();
-  async_wal_precreate_state_ = AsyncWALPrecreateState::kScheduled;
-
-  auto* ctx = new AsyncWALPrecreateContext();
-  ctx->db = this;
-  ctx->db_options = BuildDBOptions(immutable_db_options_, mutable_db_options_);
-  ctx->log_number = async_wal_precreate_wal_.log_number;
-  ctx->preallocate_block_size = preallocate_block_size;
-  env_->Schedule(&DBImpl::BGWorkAsyncWALPrecreate, ctx, Env::Priority::HIGH,
-                 nullptr);
+  try {
+    std::unique_ptr<AsyncWALPrecreateContext> ctx(
+        new AsyncWALPrecreateContext());
+    ctx->db = this;
+    ctx->db_options =
+        BuildDBOptions(immutable_db_options_, mutable_db_options_);
+    ctx->log_number = versions_->NewFileNumber();
+    ctx->preallocate_block_size = preallocate_block_size;
+    async_wal_precreate_wal_.Reset();
+    async_wal_precreate_wal_.log_number = ctx->log_number;
+    async_wal_precreate_state_ = AsyncWALPrecreateState::kScheduled;
+    env_->Schedule(&DBImpl::BGWorkAsyncWALPrecreate, ctx.get(),
+                   Env::Priority::HIGH, nullptr);
+    ctx.release();
+  } catch (...) {
+    // Precreation is optional. A rejected job owns no callback and must not
+    // strand the foreground or Close() waiting for a nonexistent completion.
+    async_wal_precreate_wal_.Reset();
+    async_wal_precreate_state_ = AsyncWALPrecreateState::kNotScheduled;
+    RecordTick(stats_, WAL_PRECREATE_FAILED);
+    bg_cv_.SignalAll();
+  }
 }
 
 DBImpl::UnpublishedWAL DBImpl::WaitForAsyncWALPrecreate() {
@@ -2651,14 +2663,25 @@ void DBImpl::BGWorkAsyncWALPrecreate(void* arg) {
   DBImpl* db = ctx->db;
 
   UnpublishedWAL new_wal;
-  IOStatus io_s = db->CreateWALWriter(ctx->db_options, ctx->log_number,
-                                      0 /* recycle_log_number */,
-                                      ctx->preallocate_block_size, &new_wal);
-  if (!io_s.ok()) {
+  bool prepared = false;
+  bool failure_counted = false;
+  try {
+    IOStatus io_s = db->CreateWALWriter(ctx->db_options, ctx->log_number,
+                                        0 /* recycle_log_number */,
+                                        ctx->preallocate_block_size, &new_wal);
+    prepared = io_s.ok();
+    if (!prepared) {
+      RecordTick(db->stats_, WAL_PRECREATE_FAILED);
+      failure_counted = true;
+      ROCKS_LOG_WARN(db->immutable_db_options_.info_log,
+                     "Async WAL precreate failed for #%" PRIu64 ": %s",
+                     ctx->log_number, io_s.ToString().c_str());
+    }
+  } catch (...) {
+    prepared = false;
+  }
+  if (!prepared && !failure_counted) {
     RecordTick(db->stats_, WAL_PRECREATE_FAILED);
-    ROCKS_LOG_WARN(db->immutable_db_options_.info_log,
-                   "Async WAL precreate failed for #%" PRIu64 ": %s",
-                   ctx->log_number, io_s.ToString().c_str());
   }
 
   TEST_SYNC_POINT("DBImpl::BGWorkAsyncWALPrecreate:BeforePublish");
@@ -2667,7 +2690,7 @@ void DBImpl::BGWorkAsyncWALPrecreate(void* arg) {
     InstrumentedMutexLock l(&db->mutex_);
     if (db->async_wal_precreate_state_ == AsyncWALPrecreateState::kScheduled &&
         db->async_wal_precreate_wal_.log_number == ctx->log_number) {
-      if (io_s.ok()) {
+      if (prepared) {
         db->async_wal_precreate_wal_ = std::move(new_wal);
         db->async_wal_precreate_state_ = AsyncWALPrecreateState::kReady;
       } else {
@@ -3040,9 +3063,12 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
 
     if (impl->immutable_db_options_.open_files_async) {
       impl->ScheduleAsyncFileOpening();
+      s = impl->error_handler_.GetBGError();
     }
-    impl->MaybeScheduleAsyncWALPrecreate(
-        impl->GetWalPreallocateBlockSize(max_write_buffer_size));
+    if (s.ok()) {
+      impl->MaybeScheduleAsyncWALPrecreate(
+          impl->GetWalPreallocateBlockSize(max_write_buffer_size));
+    }
     impl->mutex_.Unlock();
   }
 
@@ -3131,40 +3157,59 @@ struct AsyncFileOpenContext {
 void DBImpl::ScheduleAsyncFileOpening() {
   mutex_.AssertHeld();
 
-  auto* ctx = new AsyncFileOpenContext();
-  ctx->db = this;
-  ctx->file_options = versions_->file_options();
+  Status status;
+  try {
+    std::unique_ptr<AsyncFileOpenContext> ctx(new AsyncFileOpenContext());
+    ctx->db = this;
+    ctx->file_options = versions_->file_options();
 
-  for (auto cfd : *versions_->GetColumnFamilySet()) {
-    assert(!cfd->IsDropped());
-    Version* current = cfd->current();
-    VersionStorageInfo* vstorage = current->storage_info();
-    bool has_files = false;
-    for (int level = 0; level < vstorage->num_levels() && !has_files; level++) {
-      has_files = !vstorage->LevelFiles(level).empty();
+    for (ColumnFamilyData* cfd : *versions_->GetColumnFamilySet()) {
+      assert(!cfd->IsDropped());
+      Version* current = cfd->current();
+      VersionStorageInfo* vstorage = current->storage_info();
+      bool has_files = false;
+      for (int level = 0; level < vstorage->num_levels() && !has_files;
+           level++) {
+        has_files = !vstorage->LevelFiles(level).empty();
+      }
+      if (has_files) {
+        // Prepare the fallible owner index before borrowing either reference.
+        ctx->versions.push_back(current);
+        cfd->Ref();
+        current->Ref();
+      }
     }
-    if (has_files) {
-      cfd->Ref();
-      current->Ref();
-      ctx->versions.push_back(current);
-    }
+    bg_async_file_open_state_ = AsyncFileOpenState::kScheduled;
+
+    // A one-time validation job uses high priority. The DB mutex prevents its
+    // completion deleter from running before this handoff commits.
+    void (*unschedule_callback)(void*) = [](void* arg) {
+      // This void* callback contract is not a polymorphic downcast.
+      AsyncFileOpenContext* unscheduled_ctx =
+          static_cast<AsyncFileOpenContext*>(arg);
+      DBImpl* db = unscheduled_ctx->db;
+      db->mutex_.AssertHeld();
+      delete unscheduled_ctx;
+      db->bg_async_file_open_state_ = AsyncFileOpenState::kComplete;
+      db->bg_cv_.SignalAll();
+      TEST_SYNC_POINT("DBImpl::UnscheduleAsyncFileOpenCallback");
+      TEST_SYNC_POINT("DBImpl::BGWorkAsyncFileOpen:Done");
+    };
+    env_->Schedule(&DBImpl::BGWorkAsyncFileOpen, ctx.get(), Env::Priority::HIGH,
+                   &bg_async_file_open_state_, unschedule_callback);
+    ctx.release();
+    return;
+  } catch (const std::bad_alloc&) {
+    status = Status::MemoryLimit();
+  } catch (...) {
+    status = Status::Aborted();
   }
-
-  bg_async_file_open_state_ = AsyncFileOpenState::kScheduled;
-
-  // since this is a one time job, best to schedule it with high priority
-  auto unschedule_callback = [](void* arg) {
-    auto* unscheduled_ctx = static_cast<AsyncFileOpenContext*>(arg);
-    DBImpl* db = unscheduled_ctx->db;
-    db->mutex_.AssertHeld();
-    delete unscheduled_ctx;
-    db->bg_async_file_open_state_ = AsyncFileOpenState::kComplete;
-    db->bg_cv_.SignalAll();
-    TEST_SYNC_POINT("DBImpl::UnscheduleAsyncFileOpenCallback");
-    TEST_SYNC_POINT("DBImpl::BGWorkAsyncFileOpen:Done");
-  };
-  env_->Schedule(&DBImpl::BGWorkAsyncFileOpen, ctx, Env::Priority::HIGH,
-                 &bg_async_file_open_state_, unschedule_callback);
+  bg_async_file_open_state_ = AsyncFileOpenState::kComplete;
+  bg_cv_.SignalAll();
+  // Validation was never accepted. All Open consumers propagate this hard
+  // error, including paranoid_checks=false, without starting recovery work.
+  error_handler_.SetBGErrorNoAutoRecovery(
+      status, BackgroundErrorReason::kAsyncFileOpen);
 }
 
 void DBImpl::MarkAsyncFileOpenNotNeeded() {
@@ -3189,53 +3234,65 @@ void DBImpl::BGWorkAsyncFileOpen(void* arg) {
   std::unique_ptr<AsyncFileOpenContext, decltype(deleter)> ctx(raw_ctx,
                                                                deleter);
 
-  ReadOptions ro;
-  for (size_t i = 0; i < ctx->versions.size(); i++) {
-    auto* version = ctx->versions[i];
-    ColumnFamilyData* cfd = version->cfd();
+  Status status;
+  bool exceptional = false;
+  try {
+    ReadOptions ro;
+    for (size_t i = 0; i < ctx->versions.size(); i++) {
+      Version* version = ctx->versions[i];
+      ColumnFamilyData* cfd = version->cfd();
 
-    // Retained secondary handles remain readable after the primary drops the
-    // column family, so their captured Versions still need pinned readers.
-    if (cfd->IsDropped() && !db->read_only_) {
-      continue;
-    }
+      // Retained secondary handles remain readable after the primary drops the
+      // column family, so their captured Versions still need pinned readers.
+      if (cfd->IsDropped() && !db->read_only_) {
+        continue;
+      }
 
-    VersionStorageInfo* vstorage = version->storage_info();
+      VersionStorageInfo* vstorage = version->storage_info();
+      MutableCFOptions mutable_cf_options;
+      {
+        InstrumentedMutexLock l(&db->mutex_);
+        mutable_cf_options = cfd->GetLatestMutableCFOptions();
+      }
+      size_t max_file_size_for_l0_meta_pin =
+          MaxFileSizeForL0MetaPin(mutable_cf_options);
 
-    MutableCFOptions mutable_cf_options;
-    {
-      InstrumentedMutexLock l(&db->mutex_);
-      mutable_cf_options = cfd->GetLatestMutableCFOptions();
-    }
-    size_t max_file_size_for_l0_meta_pin =
-        MaxFileSizeForL0MetaPin(mutable_cf_options);
+      std::vector<std::pair<FileMetaData*, int>> files_meta;
+      for (int level = 0; level < vstorage->num_levels(); level++) {
+        for (FileMetaData* file_meta : vstorage->LevelFiles(level)) {
+          files_meta.emplace_back(file_meta, level);
+        }
+      }
 
-    std::vector<std::pair<FileMetaData*, int>> files_meta;
-    for (int level = 0; level < vstorage->num_levels(); level++) {
-      for (FileMetaData* file_meta : vstorage->LevelFiles(level)) {
-        files_meta.emplace_back(file_meta, level);
+      status = LoadTableHandlersHelper(
+          files_meta, cfd->table_cache(), ctx->file_options,
+          *vstorage->InternalComparator(), cfd->internal_stats(),
+          db->immutable_db_options_.max_file_opening_threads,
+          false /* prefetch_index_and_filter_in_cache */, mutable_cf_options,
+          max_file_size_for_l0_meta_pin, ro, &db->shutting_down_);
+      if (!status.ok()) {
+        ROCKS_LOG_ERROR(
+            db->immutable_db_options_.info_log,
+            "BGWorkAsyncFileOpen: file validation/opening failed for CF %s: %s",
+            cfd->GetName().c_str(), status.ToString().c_str());
+        break;
       }
     }
-
-    Status s = LoadTableHandlersHelper(
-        files_meta, cfd->table_cache(), ctx->file_options,
-        *vstorage->InternalComparator(), cfd->internal_stats(),
-        db->immutable_db_options_.max_file_opening_threads,
-        false /* prefetch_index_and_filter_in_cache */, mutable_cf_options,
-        max_file_size_for_l0_meta_pin, ro, &db->shutting_down_);
-    if (!s.ok()) {
-      ROCKS_LOG_ERROR(
-          db->immutable_db_options_.info_log,
-          "BGWorkAsyncFileOpen: file validation/opening failed for CF %s: %s",
-          cfd->GetName().c_str(), s.ToString().c_str());
-      InstrumentedMutexLock l(&db->mutex_);
-      if (db->read_only_) {
-        db->error_handler_.SetBGErrorNoAutoRecovery(
-            s, BackgroundErrorReason::kAsyncFileOpen);
-      } else {
-        db->error_handler_.SetBGError(s, BackgroundErrorReason::kAsyncFileOpen);
-      }
-      break;
+  } catch (const std::bad_alloc&) {
+    status = Status::MemoryLimit();
+    exceptional = true;
+  } catch (...) {
+    status = Status::Aborted();
+    exceptional = true;
+  }
+  if (!status.ok()) {
+    InstrumentedMutexLock l(&db->mutex_);
+    if (db->read_only_ || exceptional || status.IsAborted()) {
+      db->error_handler_.SetBGErrorNoAutoRecovery(
+          status, BackgroundErrorReason::kAsyncFileOpen);
+    } else {
+      db->error_handler_.SetBGError(status,
+                                    BackgroundErrorReason::kAsyncFileOpen);
     }
   }
   TEST_SYNC_POINT("DBImpl::BGWorkAsyncFileOpen:Done");

@@ -213,6 +213,14 @@ std::map<std::tuple<BackgroundErrorReason, Status::Code, bool>,
                          Status::Code::kIOError, false),
          Status::Severity::kFatalError},
         // Errors during BG async file open
+        // Resource/ownership failures cannot validate the captured SST set.
+        // Preserve a retryable hard error even with paranoid checks disabled.
+        {std::make_tuple(BackgroundErrorReason::kAsyncFileOpen,
+                         Status::Code::kAborted, true),
+         Status::Severity::kHardError},
+        {std::make_tuple(BackgroundErrorReason::kAsyncFileOpen,
+                         Status::Code::kAborted, false),
+         Status::Severity::kHardError},
         {std::make_tuple(BackgroundErrorReason::kAsyncFileOpen,
                          Status::Code::kCorruption, true),
          Status::Severity::kUnrecoverableError},

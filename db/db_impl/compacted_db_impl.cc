@@ -192,9 +192,12 @@ Status CompactedDBImpl::Open(const Options& options, const std::string& dbname,
       db->opened_successfully_ = true;
       if (db->immutable_db_options_.open_files_async) {
         db->ScheduleAsyncFileOpening();
+        s = db->error_handler_.GetBGError();
       }
     }
-    s = db->StartPeriodicTaskScheduler();
+    if (s.ok()) {
+      s = db->StartPeriodicTaskScheduler();
+    }
   }
   if (s.ok()) {
     ROCKS_LOG_INFO(db->immutable_db_options_.info_log,
