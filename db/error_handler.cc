@@ -165,6 +165,15 @@ std::map<std::tuple<BackgroundErrorReason, Status::Code, bool>,
         {std::make_tuple(BackgroundErrorReason::kFlush, Status::Code::kIOError,
                          false),
          Status::Severity::kNoError},
+        // A flush aborted before submission still owns immutable memtables.
+        // Stop background work and writes until explicit Resume(), including
+        // with paranoid checks disabled; ignoring it can strand flush waiters.
+        {std::make_tuple(BackgroundErrorReason::kFlush, Status::Code::kAborted,
+                         true),
+         Status::Severity::kHardError},
+        {std::make_tuple(BackgroundErrorReason::kFlush, Status::Code::kAborted,
+                         false),
+         Status::Severity::kHardError},
         // Errors during Write
         {std::make_tuple(BackgroundErrorReason::kWriteCallback,
                          Status::Code::kCorruption, true),

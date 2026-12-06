@@ -3141,6 +3141,7 @@ class DBImpl : public DB
     return LocalCompactionsScheduled() + remote_coordinators_scheduled_;
   }
   Status ScheduleCompaction(CompactionArg* arg, void* tag);
+  Status ScheduleFlush(Env::Priority priority);
   class RemoteCompactionCompletionGuard;
   void ScheduleRemoteCompaction(std::function<void()> work);
   void ScheduleRemoteCompactionLocked(std::function<void()> work);

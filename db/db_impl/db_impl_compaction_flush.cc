@@ -10,6 +10,7 @@
 #include <cinttypes>
 #include <deque>
 #include <memory>
+#include <new>
 #include <unordered_map>
 #include <utility>
 
@@ -3794,13 +3795,13 @@ void DBImpl::MaybeScheduleFlushOrCompaction() {
     TEST_SYNC_POINT_CALLBACK(
         "DBImpl::MaybeScheduleFlushOrCompaction:BeforeSchedule",
         &unscheduled_flushes_);
-    bg_flush_scheduled_++;
-    FlushThreadArg* fta = new FlushThreadArg;
-    fta->db_ = this;
-    fta->thread_pri_ = Env::Priority::HIGH;
-    env_->Schedule(&DBImpl::BGWorkFlush, fta, Env::Priority::HIGH, this,
-                   &DBImpl::UnscheduleFlushCallback);
-    --unscheduled_flushes_;
+    Status schedule_status = ScheduleFlush(Env::Priority::HIGH);
+    if (!schedule_status.ok()) {
+      error_handler_.SetBGErrorNoAutoRecovery(schedule_status,
+                                              BackgroundErrorReason::kFlush);
+      bg_cv_.SignalAll();
+      return;
+    }
     TEST_SYNC_POINT_CALLBACK(
         "DBImpl::MaybeScheduleFlushOrCompaction:AfterSchedule:0",
         &unscheduled_flushes_);
@@ -3812,13 +3813,13 @@ void DBImpl::MaybeScheduleFlushOrCompaction() {
     while (unscheduled_flushes_ > 0 &&
            bg_flush_scheduled_ + bg_compaction_scheduled_ <
                bg_job_limits.max_flushes) {
-      bg_flush_scheduled_++;
-      FlushThreadArg* fta = new FlushThreadArg;
-      fta->db_ = this;
-      fta->thread_pri_ = Env::Priority::LOW;
-      env_->Schedule(&DBImpl::BGWorkFlush, fta, Env::Priority::LOW, this,
-                     &DBImpl::UnscheduleFlushCallback);
-      --unscheduled_flushes_;
+      Status schedule_status = ScheduleFlush(Env::Priority::LOW);
+      if (!schedule_status.ok()) {
+        error_handler_.SetBGErrorNoAutoRecovery(schedule_status,
+                                                BackgroundErrorReason::kFlush);
+        bg_cv_.SignalAll();
+        return;
+      }
     }
   }
 
@@ -3859,6 +3860,27 @@ void DBImpl::MaybeScheduleFlushOrCompaction() {
     }
     unscheduled_compactions_--;
   }
+}
+
+Status DBImpl::ScheduleFlush(Env::Priority priority) {
+  mutex_.AssertHeld();
+  assert(unscheduled_flushes_ > 0);
+  try {
+    std::unique_ptr<FlushThreadArg> arg(new FlushThreadArg{this, priority});
+    env_->Schedule(&DBImpl::BGWorkFlush, arg.get(), priority, this,
+                   &DBImpl::UnscheduleFlushCallback);
+    arg.release();
+  } catch (const std::bad_alloc&) {
+    return Status::MemoryLimit();
+  } catch (...) {
+    return Status::Aborted();
+  }
+  // The worker cannot enter this DB before mutex_ is released. Publish both
+  // counters only after the queue owns the argument, leaving failed work
+  // pending for Resume() rather than inventing a scheduled job.
+  ++bg_flush_scheduled_;
+  --unscheduled_flushes_;
+  return Status::OK();
 }
 
 class DBImpl::RemoteCompactionCompletionGuard {
