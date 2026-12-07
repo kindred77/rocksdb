@@ -6,11 +6,29 @@
 #pragma once
 
 #include <memory>
+#include <new>
 
 #include "rocksdb/customizable.h"
 #include "rocksdb/status.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+// An explicit allocator capacity refusal, distinct from a physical allocation
+// failure. Retryable means this request can fit after other owners release
+// capacity; an intrinsically oversized request must report false. Constructing
+// or inspecting this exception does not allocate.
+class MemoryAllocationLimit : public std::bad_alloc {
+ public:
+  explicit MemoryAllocationLimit(bool retryable) noexcept
+      : retryable_(retryable) {}
+  bool retryable() const noexcept { return retryable_; }
+  const char* what() const noexcept override {
+    return "RocksDB allocator capacity limit";
+  }
+
+ private:
+  bool retryable_;
+};
 
 // MemoryAllocator is an interface that a client can implement to supply custom
 // memory allocation and deallocation methods. See rocksdb/cache.h for more
